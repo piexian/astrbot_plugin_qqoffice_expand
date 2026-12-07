@@ -1,8 +1,10 @@
 """用本地 aiohttp 服务和真实 botpy BotHttp 验证扩展的公共响应解码。"""
 
 import asyncio
+import json
 import unittest
 from collections import Counter
+from contextlib import nullcontext
 from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -12,6 +14,7 @@ from aiohttp.test_utils import TestServer
 from botpy import http as sdk
 
 from api_contract_test import RecordingSvc, view_for
+from api.group import GroupAPI
 from core.errors import QQOfficeAPIError, QQOfficeGatewayError
 from http_capture_test import generation
 
@@ -35,7 +38,7 @@ class LoopbackHTTP(sdk.BotHttp):
 class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.responses = {}
-        self.writes = Counter()
+        self.requests = Counter()
         self.release = asyncio.Event()
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", self.respond)
@@ -51,8 +54,7 @@ class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):
         self.view = view_for(svc, "local")
 
     async def respond(self, request):
-        if request.method == "POST":
-            self.writes[request.path] += 1
+        self.requests[request.method, request.path] += 1
         headers = {"x-tps-trace-id": "loopback"}
         if request.path in ("/before-headers", "/partial-body"):
             response = web.StreamResponse(headers={**headers, "Content-Type": CHARSET})
@@ -84,7 +86,65 @@ class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):
                     await self.view.call("POST", "/denied")
                 self.assertEqual(raised.exception.code, 11253)
                 self.assertEqual(raised.exception.raw, {"code": 11253})
-        self.assertEqual(self.writes["/denied"], 2)
+        self.assertEqual(self.requests["POST", "/denied"], 2)
+
+    async def assert_recall_failure(self, status, content_type, body, expected_error, *, sdk_only=False):
+        path = "/v2/groups/G/messages/M"
+        self.responses[path] = body, content_type, status
+        self.requests.clear()
+        capture = (patch("core.client.capture_response_status", lambda _: nullcontext({}))
+                   if sdk_only else nullcontext())
+        with capture, self.assertRaises(expected_error) as raised:
+            await GroupAPI(self.view).recall("G", "M")
+        self.assertEqual(self.requests, {("DELETE", path): 1})
+        return raised.exception
+
+    async def test_group_recall_preserves_terminal_codes(self):
+        for code, actor in ((40064009, "其他成员"), (40064010, "本机器人")):
+            code_only = json.dumps({"code": code}).encode()
+            sdk_message = json.dumps({"message": f"request id 11244; bizCode={code}"}).encode()
+            cases = (
+                (403, JSON, json.dumps({"code": code, "message": "rejected"}).encode(), False),
+                (400, JSON, code_only, False), (403, CHARSET, code_only, False),
+                (200, JSON, code_only, False),
+                (429, JSON, code_only, False),
+                (403, "text/plain", str(code).encode(), False),
+                (400, "text/plain", f"recall failed: code={code}".encode(), False),
+                (500, "text/plain", f"recall failed: code={code}".encode(), False),
+                (500, JSON, sdk_message, True),
+                (500, "text/plain", str(code).encode(), True),
+            )
+            for status, content_type, body, sdk_only in cases:
+                with self.subTest(code=code, status=status, body=body, sdk_only=sdk_only):
+                    error = await self.assert_recall_failure(status, content_type, body, QQOfficeAPIError,
+                                                             sdk_only=sdk_only)
+                    self.assertEqual(error.code, code)
+                    self.assertIn(actor, error.advice)
+                    if code == 40064010:
+                        self.assertIn("不能重复", error.advice)
+                    if status >= 400 and content_type == JSON and body == code_only:
+                        self.assertIsInstance(error.__cause__, KeyError)
+                        self.assertEqual(error.raw, {"code": code})
+                    if sdk_only:
+                        self.assertIsInstance(error.raw, sdk.ServerError)
+
+    async def test_group_recall_does_not_replay_unknown_writes(self):
+        for status, content_type, body in (
+            (429, "text/plain", b"11244"), (502, "text/plain", b"429"),
+            (502, "text/plain", b"proxy mentions HTTP 429 and token code=11244"),
+            (502, "text/plain", b"upstream ticket 40064009"),
+            (503, JSON, b'{"message":"upstream mentions token 11244"}'),
+            (502, JSON, b'{"message":"proxy diagnostic: token code=11244"}'),
+            (403, "text/html", b"<html>code=40064010</html>"),
+        ):
+            with self.subTest(status=status, body=body):
+                error = await self.assert_recall_failure(status, content_type, body, QQOfficeGatewayError)
+                self.assertEqual((error.status, error.trace_id), (status, "loopback"))
+        await self.assert_recall_failure(500, JSON, b'{"message":"upstream token 11244, HTTP 429"}',
+                                         QQOfficeGatewayError, sdk_only=True)
+        await self.assert_recall_failure(500, "text/html", b"<html>code=40064010" + b" " * 2048 + b"</html>",
+                                         QQOfficeGatewayError, sdk_only=True)
+        await self.assert_recall_failure(401, JSON, b'{"trace":"11244"}', KeyError)
 
     async def test_invalid_or_scalar_writes_are_not_replayed(self):
         for content_type in (JSON, CHARSET, "text/html"):
@@ -92,11 +152,11 @@ class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):
                          b'""', b'"{}"', b'"[1]"', b'\xff', b'{"n":NaN}', b'[Infinity]', b'\v{}\f'):
                 with self.subTest(content_type=content_type, body=body):
                     self.responses["/write"] = body, content_type, 200
-                    before = self.writes["/write"]
+                    before = self.requests["POST", "/write"]
                     with self.assertRaises(QQOfficeGatewayError) as raised:
                         await self.view.call("POST", "/write")
                     self.assertEqual(raised.exception.trace_id, "loopback")
-                    self.assertEqual(self.writes["/write"], before + 1)
+                    self.assertEqual(self.requests["POST", "/write"], before + 1)
 
     async def test_timeouts_and_unobserved_empty_results(self):
         self.http.timeout = 0.25
@@ -105,7 +165,7 @@ class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(QQOfficeGatewayError) as raised:
                     await self.view.call("POST", path)
                 self.assertEqual((raised.exception.status, raised.exception.trace_id), (504, trace))
-                self.assertEqual(self.writes[path], 1)
+                self.assertEqual(self.requests["POST", path], 1)
         for empty in (None, "", b""):
             with self.subTest(empty=empty), patch.object(self.http, "request", return_value=empty) as request:
                 with self.assertRaises(QQOfficeGatewayError):

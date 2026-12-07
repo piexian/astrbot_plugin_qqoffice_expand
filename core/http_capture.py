@@ -29,7 +29,7 @@ def capture_response_status(http_module):
         return
     state = _state(http_module)
     installed = state["installed"]
-    if state["users"] == 0 or not getattr(installed, "_qqoffice_success_body", False):
+    if state["users"] == 0 or not getattr(installed, "_qqoffice_code_only_error", False):
         # 升级仍在使用的旧观察器时保留其前驱，让最后退出的调用正确还原。
         if original is installed:
             original = state["previous"]
@@ -43,24 +43,33 @@ def capture_response_status(http_module):
             try:
                 result = await original(response)
             except Exception as exc:
-                if captured is not None:
-                    captured["status"] = response.status
-                    captured["headers"] = response.headers
+                if captured is None:
+                    raise
+                status = response.status
+                captured["status"] = status
+                captured["headers"] = response.headers
                 sdk_error = type(exc).__module__ == "botpy.errors"
-                accepted = getattr(http_module, "HTTP_OK_STATUS", (response.status,))
                 missing_message = isinstance(exc, KeyError) and exc.args == ("message",)
-                if return_body and response.status not in accepted and (sdk_error or missing_message):
-                    # botpy 会把不在其成功状态列表里的 2xx 当作错误响应。
-                    return await response.read()
-                if (
-                    captured is not None
-                    and sdk_error
-                    and response.status >= 400
-                ):
-                    captured["body"] = await response.text()
-                    captured["error"] = from_http_response(
-                        response.status, captured["body"], response.headers
-                    )
+                if 200 <= status < 300:
+                    accepted = getattr(http_module, "HTTP_OK_STATUS", (status,))
+                    if return_body and status not in accepted and (sdk_error or missing_message):
+                        return await response.read()
+                    raise
+
+                if sdk_error and status >= 400:
+                    body = await response.text()
+                elif missing_message and response.headers.get("content-type") == "application/json":
+                    # botpy 读取 data["message"] 失败时，只有原始对象中的业务码能确认拒绝。
+                    body = await response.json()
+                    code = body.get("code") if isinstance(body, dict) else None
+                    if isinstance(code, str) and code.isascii() and code.isdecimal():
+                        code = int(code)
+                    if type(code) is not int or code <= 0:
+                        raise
+                else:
+                    raise
+                captured["body"] = body
+                captured["error"] = from_http_response(status, body, response.headers)
                 raise
             if captured is not None:
                 captured["status"] = response.status
@@ -71,6 +80,7 @@ def capture_response_status(http_module):
             return result
 
         observed._qqoffice_success_body = True
+        observed._qqoffice_code_only_error = True
         state["previous"] = original
         state["installed"] = observed
         http_module._handle_response = observed
