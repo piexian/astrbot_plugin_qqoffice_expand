@@ -21,7 +21,7 @@ from api.guild import GuildAPI
 from core.builders import btn
 from core.client import (generate_msg_seq, resolve_endpoint_key, execute_call,
                          upload_media_bound, material_upload_bound)
-from core.errors import QQOfficeAPIError, QQOfficeGatewayError
+from core.errors import QQOfficeAPIError, QQOfficeGatewayError, QQOfficeNotSupported, from_http_response
 from core.events import AdapterPatcher, EVENT_SPECS, EventBus, normalize_event, _PLUGIN_INTENT_BITS
 from core.ratelimit import ENDPOINT_LIMITS, RateLimiter, _ProactiveQuota
 from core.refstore import RefStore
@@ -120,6 +120,81 @@ class _View:
 def view_for(svc, pid, mode="instance"):
     route = svc.routes.route_of(pid)
     return _View(svc, BoundSource.for_instance(pid, route.robot_key))
+
+
+class RemoveMembersTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        svc = RecordingSvc()
+        svc.add("g", "APP1")
+        self.group = GroupAPI(view_for(svc, "g"))
+        self.http = svc.http_of("g")
+
+    def sent_requests(self):
+        return [(method, path, kw["json"]) for method, path, kw in self.http.requests]
+
+    async def test_sends_only_final_member_list(self):
+        self.http.response = {"remove_members_result": "success"}
+        full = [f"M{i}" for i in range(20)]
+        options = {"add_to_member_blacklist": False, "member_openids": full}
+        for kwargs, expected in (({}, ["M"]), ({"add_to_member_blacklist": False}, ["M"]),
+                                 ({"extra": options}, full)):
+            with self.subTest(kwargs=kwargs):
+                self.http.requests.clear()
+                result = await self.group.remove_members("G", ["M"], **kwargs)
+                self.assertEqual(result, {"remove_members_result": "success"})
+                self.assertEqual(self.sent_requests(), [
+                    ("POST", "/v2/groups/G/batch_remove_members", {"member_openids": expected}),
+                ])
+        self.assertEqual(options, {"add_to_member_blacklist": False, "member_openids": full})
+
+    async def test_invalid_targets_and_legacy_flags_send_nothing(self):
+        for invalid in ([], ["M"] * 21, "M", [""], [" \t"], ["M", 3], None):
+            for members, kwargs in ((invalid, {}), (["M"], {"extra": {"member_openids": invalid}})):
+                with self.subTest(members=members, kwargs=kwargs), self.assertRaisesRegex(
+                    QQOfficeNotSupported, "member_openids"
+                ):
+                    await self.group.remove_members("G", members, **kwargs)
+        for kwargs in ({"add_to_member_blacklist": True}, {"extra": {"add_to_member_blacklist": True}},
+                       {"add_to_member_blacklist": True, "extra": {"add_to_member_blacklist": False}}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(QQOfficeNotSupported, r"group\.set_blacklist"):
+                await self.group.remove_members("G", ["M"], **kwargs)
+        with self.assertRaisesRegex(QQOfficeNotSupported, "仅支持 member_openids"):
+            await self.group.remove_members("G", ["M"], extra={"op": "add"})
+        self.assertEqual(self.http.requests, [])
+
+    async def test_permission_switches_from_response_and_sdk_text(self):
+        from botpy.errors import ForbiddenError
+
+        for code, switch in ((40103012, "群主"), (40103011, "WEB 管理端")):
+            with self.subTest(code=code):
+                self.http.response = {"code": code, "message": "操作权限已关闭"}
+                with self.assertRaises(QQOfficeAPIError) as structured:
+                    await self.group.remove_members("G", ["M"])
+                text = f"permission denied: code={code}"
+                with patch.object(self.http, "request", side_effect=ForbiddenError(text)):
+                    with self.assertRaises(QQOfficeAPIError) as sdk_text:
+                        await self.group.remove_members("G", ["M"])
+                for error in (structured.exception, sdk_text.exception, from_http_response(403, text)):
+                    self.assertEqual(error.code, code)
+                    self.assertIn(switch, error.advice)
+                    self.assertIn("移除群成员", error.advice)
+
+    async def test_explicit_blacklist_and_decline_keep_their_contracts(self):
+        self.http.response = {"fail_openids": ["M2"]}
+        result = await self.group.set_blacklist("G", "add", ["M1", "M2"])
+        self.assertEqual(result, {"fail_openids": ["M2"]})
+        self.http.response = {}
+        approval = {"op": "decline", "join_request_id": "R", "add_to_member_blacklist": True}
+        self.assertEqual(await self.group.join_approve("G", "M3", **approval), {})
+        self.assertEqual(self.sent_requests(), [
+            ("POST", "/v2/groups/G/member_blacklist", {"op": "add", "member_openids": ["M1", "M2"]}),
+            ("POST", "/v2/groups/G/approval_join_request/M3", approval),
+        ])
+        self.http.response = {"code": 11253, "message": "permission denied"}
+        with self.assertRaises(QQOfficeAPIError) as denied:
+            await self.group.set_blacklist("G", "add", ["M2"])
+        self.assertEqual(denied.exception.code, 11253)
+        self.assertIn("白名单", denied.exception.advice)
 
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):

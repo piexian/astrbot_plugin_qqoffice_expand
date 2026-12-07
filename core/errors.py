@@ -51,6 +51,8 @@ ERROR_ADVICE: dict[int, str] = {
     40034128: "被动回复时间或次数超限：改用主动消息",
     40062003: "撤回无权限：需机器人为群管理员或仅撤回自己的消息",
     40064004: "已超出消息撤回时限（2 分钟）",
+    40103012: "请群主为机器人打开“移除群成员”权限开关",
+    40103011: "请在 WEB 管理端为机器人打开“移除群成员”开关",
     11253: "应用无接口访问权限：该接口仅白名单机器人可用，联系平台运营申请",
     40093001: "文件上传或分片转存失败：按 upload_config 的重试间隔与时限重试",
     40093002: "当日上传容量超限（每日累计 2G）：请明日再试或改用外链 URL",
@@ -87,8 +89,10 @@ ERROR_ADVICE: dict[int, str] = {
 
 RATE_LIMITED_CODES = frozenset({429, 40034100})
 TOKEN_EXPIRED_CODES = frozenset({11244})
-# 官方 biz 码形态：4003xxxx / 4005xxxx / 4009300x（8 位）、220xx、63000x、11244、11253
-_CODE_RE = _re.compile(r"\b(11244|11253|220\d\d|4003\d{4}|4005\d{4}|4009300[12]|63000\d)\b")
+# SDK 异常可能只有文本，只匹配已知业务码或码段。
+_CODE_RE = _re.compile(
+    r"\b(11244|11253|220\d\d|4003\d{4}|4005\d{4}|4009300[12]|4010301[12]|63000\d)\b"
+)
 
 _UPLOAD_DAILY_LIMIT_CODE = 40093002
 
@@ -186,6 +190,9 @@ def from_http_response(status: int, body, headers=None) -> QQOfficeAPIError | QQ
         except (ValueError, TypeError):
             if status >= 500 or status == 429:
                 return QQOfficeGatewayError(status, trace_id, stripped[:120])
+            code = extract_biz_code(stripped)
+            if code in (40103011, 40103012):
+                return QQOfficeAPIError(code, stripped[:200], raw=body)
             return QQOfficeAPIError(status, stripped[:200], raw=body)
 
     if isinstance(body, dict):

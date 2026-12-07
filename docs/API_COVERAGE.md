@@ -46,11 +46,13 @@ AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 
 | 自动审批策略 | `strategy_list/create/update/delete/execute/whitelist` | [策略列表](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_join_approval_strategy.get.html)及其相邻五个接口均已封装；[更新策略](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_join_approval_strategy_strategy_id.patch.html)使用 `group_action`；[执行策略](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_join_approval_strategy_strategy_id_execute.post.html)为异步操作，返回成功不代表扫描完成 |
 | 成员列表 | `group.members` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members.get.html)：60 QPM；仅 cursor 分页，每页最多 30 人，响应 `members/next_cursor` |
 | 成员详情 | `group.member_info` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members_member_openid.get.html)：30 QPM，含昵称、角色、入群时间等 |
-| 批量移除 | `group.remove_members` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html)：30 QPM，最多 20 人；检查 `add_to_member_blacklist_fail_openids` |
+| 批量移除 | `group.remove_members` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_batch_remove_members.post.html)：30 QPM，只发 `member_openids`（1 至 20 个非空字符串），超限不拆批；成功返回 `remove_members_result: "success"` |
 | 黑名单列表 | `group.blacklist` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.get.html)：30 QPM，`limit` 默认 20、最大 100，响应 `users/next_cursor` |
 | 黑名单增删 | `group.set_blacklist` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_member_blacklist.post.html)：60 QPM，`op=add/del`，最多 20 人；add 要求目标已不在群中，检查 `fail_openids` |
 
-成员列表/详情、批量移除、黑名单两个接口目前标注内邀、白名单可用；未授权时保留 `11253` 错误。审批和禁言需要机器人是群管理员。
+批量移除忽略旧参数 `add_to_member_blacklist=False`；命名参数或 `extra` 要求拉黑时，插件在请求前抛出 `QQOfficeNotSupported`。`extra["member_openids"]` 覆盖原名单后仍须通过校验，其他未声明的字段会被拒绝。需要拉黑时，确认移除成功后再显式调用 `group.set_blacklist`，并检查该调用返回的 `result["fail_openids"]`。
+
+批量移除返回 `40103012` 时请群主打开“移除群成员”权限；返回 `40103011` 时请在 WEB 管理端打开该开关。成员列表、成员详情和黑名单接口仍限白名单，未授权时返回 `11253`。审批和禁言需要机器人是群管理员。
 
 禁言批量上限存在 10/20 人的文档版本差异；插件不强制截断批量列表，调用方应以自己应用的实际权限和服务端结果为准。
 
@@ -114,10 +116,8 @@ async def list_group_members(qq, group_openid):
 
 
 async def remove_and_report(qq, group_openid, member_openids):
-    result = await qq.group.remove_members(
-        group_openid, member_openids, add_to_member_blacklist=True
-    )
-    return result["remove_members_result"], result.get("add_to_member_blacklist_fail_openids", [])
+    result = await qq.group.remove_members(group_openid, member_openids)
+    return result["remove_members_result"]
 
 
 async def stream_reply(qq, user_openid, request_msg_id, first_text, remaining_text):
