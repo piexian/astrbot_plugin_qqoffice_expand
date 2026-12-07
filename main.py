@@ -1,7 +1,7 @@
 """astrbot_plugin_qqoffice_expand — QQ 官方机器人扩展能力中台（N 实例版）。
 
 接入方式见 README（get_registered_star 取 star_cls 后 get_service）：
-- service = star_cls.get_service(api_version=1)：公开服务门面（SDK v1），
+- service = star_cls.get_service(2)：公开服务门面（SDK v2），
   提供 get_status()/capabilities()/wait_ready() 与委托入口；
 - service.instance("qq_sales")：明确配置实例 ID 的主动调用视图（创建时即校验
   本体当前实例并固定机器人身份，改绑 AppID 后旧视图明确失败）；
@@ -85,8 +85,6 @@ class Main(Star):
         self._build_namespaces()
 
         self.md = builders.md
-        self.kb = builders.Keyboard
-        self.btn = builders.btn
         self.reference = builders.reference
         self.md_image = builders.md_image
 
@@ -293,16 +291,11 @@ class Main(Star):
 
     # ---------------- 公开门面 / 订阅 / 目录 / 状态 ----------------
 
-    def get_service(self, api_version: int = 1) -> QQOfficeService:
-        """获取公开服务门面（SDK v1）。
-
-        同步方法；同次加载返回同一服务对象；未配置或初始化中也可获取并
-        查询状态。仅接受真正的 int 1（不接受 bool）；不支持时抛
-        PluginServiceError(code="unsupported_version")。
-        """
+    def get_service(self, api_version: int = SERVICE_API_VERSION) -> QQOfficeService:
+        """获取当前 SDK 门面；不支持的版本立即抛出 unsupported_version。"""
         if type(api_version) is not int or api_version != SERVICE_API_VERSION:
             raise PluginServiceError(
-                "unsupported_version", "仅支持 QQ 官方扩展服务接口 v1"
+                "unsupported_version", f"仅支持 QQ 官方扩展服务接口 v{SERVICE_API_VERSION}"
             )
         return self._service
 
@@ -328,7 +321,7 @@ class Main(Star):
     async def wait_ready(self, timeout: float = 60.0) -> bool:
         """兼容入口：就绪返回 True，超时返回 False（不抛错）。
 
-        新接入请用 get_service(api_version=1).wait_ready()（协议化：返回
+        新接入请用 get_service(2).wait_ready()（协议化：返回
         状态快照或抛 TimeoutError / service_closed）。
         """
         deadline = asyncio.get_running_loop().time() + timeout
@@ -561,7 +554,7 @@ class BoundView:
     # -- 便捷发送 --
 
     async def send_rich(self, *, content: str | None = None,
-                        markdown: dict | None = None, keyboard: dict | None = None,
+                        markdown: dict | None = None,
                         reference: dict | None = None, media=None,
                         file_type: int = 1, msg_id: str | None = None,
                         event_id: str | None = None,
@@ -586,7 +579,7 @@ class BoundView:
         return await send_rich_bound(
             self._svc, self._bound,
             scene=scene, target_openid=target_openid, content=content,
-            markdown=markdown, keyboard=keyboard, reference=reference,
+            markdown=markdown, reference=reference,
             media=media, file_type=file_type, msg_id=msg_id, event_id=event_id,
             event_id_source=event_id_source, msg_seq=msg_seq, extra=extra,
             on_mutex=on_mutex,
@@ -643,6 +636,9 @@ def _resolve_event_target(event) -> tuple[str | None, str | None, str | None]:
     mo = getattr(event, "message_obj", None)
     platform = getattr(getattr(event, "platform", None), "name", "") or ""
     if platform and platform not in ADAPTER_NAMES:
+        return None, None, None
+    if getattr(event, "is_button_interaction", lambda: False)():
+        # 本体按钮的 message_id 是互动 ID，不能据此推断被动回复。
         return None, None, None
     raw = getattr(mo, "raw_message", None)
     guild_id = raw.get("guild_id") if isinstance(raw, dict) else getattr(raw, "guild_id", None)

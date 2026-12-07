@@ -13,8 +13,7 @@
 ③ client.on_xxx：ws_dispatch 动态 getattr，setattr 即注册；事件携带不可变
    EventSource，订阅分全局/实例作用域，单事件只查相关索引。
 
-INTERACTION_CREATE 的 type=11/12 自动 PUT /interactions/{id} code=0
-（3 秒时限、同 id 一次）；应答经来源视图（AckTracker 预留/终态语义）。
+消息按钮由本体处理。扩展分发非按钮互动，仅对快捷菜单（type=12）按来源自动应答。
 """
 
 from __future__ import annotations
@@ -33,6 +32,7 @@ from .routing import EventSource, PassiveWindows, ReplyWindow, RouteCore
 
 _RAW_EVENT: "object | None" = None  # 延迟创建的 ContextVar，见 _raw_event()
 _DROP_WARN_INTERVAL = 60.0   # 过载告警同类最短间隔（秒）
+_NON_BUTTON_INTERACTION = "qqoffice_interaction_create"
 
 __all__ = ["QQOfficeEvent", "EventBus", "AdapterPatcher", "EVENT_SPECS",
            "INTENT_BITS", "make_first_subscribe_hook"]
@@ -138,6 +138,11 @@ def _field(obj: Any, name: str, default=None):
     if isinstance(d, dict):
         return d.get(name, default)
     return default
+
+
+def _interaction_type(raw: dict) -> int | None:
+    kind = raw.get("type")
+    return kind if kind is not None else _field(raw.get("data"), "type")
 
 
 def observe_message(windows: PassiveWindows, scene: str, message, *, target=None,
@@ -441,9 +446,13 @@ class EventBus:
     async def emit(self, ev: QQOfficeEvent) -> None:
         if self._stopping:
             return
+        if ev.is_interaction:
+            kind = _interaction_type(ev.raw)
+            if kind == 11:
+                return
+            if kind == 12 and self.config.get("interaction_auto_ack", True):
+                self._auto_ack(ev)
         self.counts[ev.type] = self.counts.get(ev.type, 0) + 1
-        if ev.is_interaction and self.config.get("interaction_auto_ack", True):
-            self._auto_ack(ev)
         source = ev.source
         handlers = list(self._subs.get(ev.type, [])) + list(self._any)
         if source is not None:
@@ -518,9 +527,6 @@ class EventBus:
 
     def _auto_ack(self, ev: QQOfficeEvent) -> None:
         """从事件来源路由应答；预留/终态语义见 AckTracker。"""
-        interaction_type = ev.raw.get("type") or _field(ev.raw.get("data"), "type")
-        if interaction_type not in (11, 12):
-            return
         iid = ev.interaction_id or (ev.raw or {}).get("id")
         source = ev.source
         if not iid or source is None or self._ack_caller is None or self._routes is None:
@@ -642,6 +648,7 @@ class AdapterPatcher:
         self._by_platform: dict[str, int] = {}          # platform_id -> id(route)
         self._class_parser_names: set[str] = set()
         self._class_parser_funcs: dict[str, Any] = {}   # name -> 实际创建函数（身份比较）
+        self._interaction_state_cls = None
         self._hooks_installed = False
         self._inbound_recorder: Callable[[Any, Any], None] | None = None
         self._states_by_id: dict[int, Any] = {}   # id(state) -> state（恢复补丁用）
@@ -1006,6 +1013,24 @@ class AdapterPatcher:
             from botpy.connection import ConnectionState
         except Exception:
             return
+        if (hasattr(ConnectionState, "parse_interaction_create")
+                and self._may_install_hook(ConnectionState, self._CTOR_MARK)):
+            previous = ConnectionState.__init__
+
+            def _state_init(state, *args, **kwargs):
+                previous(state, *args, **kwargs)
+                if self._stopping:
+                    return
+                client = getattr(state._dispatch, "__self__", None)
+                handler = getattr(client, f"on_{_NON_BUTTON_INTERACTION}", None)
+                patch = getattr(handler, "_qqoffice_patch", None)
+                if isinstance(patch, _InstancePatch) and patch.route.client is client:
+                    self._patch_interaction_parser(patch, state)
+
+            setattr(ConnectionState, self._CTOR_MARK,
+                    {"owner": self, "previous": previous, "installed": _state_init})
+            ConnectionState.__init__ = _state_init
+            self._interaction_state_cls = ConnectionState
         for spec in EVENT_SPECS.values():
             if not spec.needs_parser:
                 continue
@@ -1036,6 +1061,26 @@ class AdapterPatcher:
         if state is not None and all(state is not cur for cur in states):
             states.append(state)
         return states
+
+    def _patch_interaction_parser(self, patch: _InstancePatch, state) -> None:
+        """在已有或刚建好的连接上分流原始互动，不接管宿主按钮回调。"""
+        key = "interaction_create"
+        original = state.parsers.get(key)
+        if original is None or self._patches.get(id(patch.route)) is not patch:
+            return
+        known = patch.parser_patches.setdefault(id(state), {})
+        if key in known:
+            return
+
+        def split(payload):
+            if (self._patches.get(id(patch.route)) is patch
+                    and _interaction_type(payload.get("d", payload)) != 11):
+                return state._dispatch(_NON_BUTTON_INTERACTION, payload)
+            return original(payload)
+
+        self._states_by_id[id(state)] = state
+        known[key] = (original, split)
+        state.parsers[key] = split
 
     def _patch_parsers_instance(self, patch: _InstancePatch) -> None:
         """包装实例 state 的扩展事件 parser；记录 dict[state][event] = (original, wrapper)。"""
@@ -1068,12 +1113,15 @@ class AdapterPatcher:
 
             for spec in EVENT_SPECS.values():
                 key = spec.name.lower()
+                if key == "interaction_create":
+                    self._patch_interaction_parser(patch, state)
+                    continue
                 existing = known.get(key)
                 original = parsers.get(key)
                 if existing is not None:
                     _, wrapper = existing
-                    if parsers.get(key) is wrapper:
-                        continue             # 稳定：无新 wrapper
+                    if original is wrapper:
+                        continue
                     if original is None and not spec.needs_parser:
                         continue
                 if original is None and not spec.needs_parser:
@@ -1201,13 +1249,16 @@ class AdapterPatcher:
 
     def _mount_handlers(self, patch: _InstancePatch) -> None:
         for spec in EVENT_SPECS.values():
-            attr = f"on_{spec.name.lower()}"
+            name = _NON_BUTTON_INTERACTION if spec.name == "INTERACTION_CREATE" else spec.name.lower()
+            attr = f"on_{name}"
             if hasattr(patch.route.client, attr):
                 continue   # 适配器自有 on_xxx（普通消息）绝不覆盖
             if attr in patch.on_handlers:
                 handler = patch.on_handlers[attr]
             else:
                 handler = self._make_handler(patch, spec)
+                if name == _NON_BUTTON_INTERACTION:
+                    handler._qqoffice_patch = patch
                 setattr(patch.route.client, attr, handler)
                 patch.on_added.append(attr)
                 patch.on_handlers[attr] = handler
@@ -1219,8 +1270,8 @@ class AdapterPatcher:
         inbound = self._inbound_recorder
 
         async def _handler(*args):
-            if bus._stopping:
-                return   # 已卸载：旧 wrapper 被第三方持有时也不再投递
+            if bus._stopping or self._patches.get(id(route)) is not patch:
+                return
             obj = args[0] if args else None
             captured = _raw_event().get()
             payload = captured[1] if captured and captured[0] == spec.name.lower() else obj
@@ -1279,6 +1330,8 @@ class AdapterPatcher:
                 except Exception:
                     pass
         self._ctor_pending.clear()   # 释放对历次重载 client 的强引用
+        self._teardown_hook(self._interaction_state_cls, self._CTOR_MARK, "__init__")
+        self._interaction_state_cls = None
         if self._class_parser_names:
             try:
                 from botpy.connection import ConnectionState

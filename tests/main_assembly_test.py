@@ -205,8 +205,8 @@ async def test_requests():
 
 async def test_events():
     async with service() as (svc, pm, inst):
-        handler = inst.client.on_interaction_create
-        await handler({"id": "I", "type": 11})
+        handler = inst.client.on_qqoffice_interaction_create
+        await handler({"id": "I", "type": 12})
         results = await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
         t("真实 Main 自动 ACK 已接线",
           bool(inst.client.http.calls)
@@ -398,9 +398,9 @@ async def test_dispatch_outcomes():
     # 自动 ACK：未知结果保留去重
     async with service() as (svc, pm, inst):
         inst.client.http.response = None
-        handler = inst.client.on_interaction_create
+        handler = inst.client.on_qqoffice_interaction_create
         for _ in range(2):
-            await handler({"id": "I", "type": 11})
+            await handler({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
         t("未知结果自动 ACK 不重复应答", len(inst.client.http.calls) == 1,
           len(inst.client.http.calls))
@@ -411,7 +411,7 @@ async def test_dispatch_outcomes():
                 raise C.QQOfficeAPIError(400, "explicit rejection")
         inst.client.http.on_request = reject_once
         for _ in range(2):
-            await inst.client.on_interaction_create({"id": "I", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
         t("明确拒绝的 ACK 释放后可重答", len(inst.client.http.calls) == 2,
           len(inst.client.http.calls))
@@ -425,9 +425,9 @@ async def test_dispatch_outcomes():
             raise asyncio.CancelledError()
         inst.client.http.on_request = reject_first
         with patch.object(C.asyncio, "sleep", cancel_retry_wait):
-            await inst.client.on_interaction_create({"id": "I", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
-        await inst.client.on_interaction_create({"id": "I", "type": 11})
+        await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
         await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
         t("拒绝后取消的 ACK 释放且可重答", len(inst.client.http.calls) == 2,
           len(inst.client.http.calls))

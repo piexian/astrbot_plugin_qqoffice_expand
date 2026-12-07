@@ -32,10 +32,10 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         async with fixture.service() as (svc, _, inst):
             key = svc.routes.route_of("A").robot_key
             old = svc.states.get(key)
-            event = {"id": "E", "d": {"id": "I", "type": 11, "user_openid": "U"}}
-            await inst.client.on_interaction_create(event)
+            event = {"id": "E", "d": {"id": "I", "type": 12, "user_openid": "U"}}
+            await inst.client.on_qqoffice_interaction_create(event)
             svc._prune_idle_states()
-            await inst.client.on_interaction_create(event)
+            await inst.client.on_qqoffice_interaction_create(event)
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertIs(svc.states.get(key), old)
             self.assertEqual(len(inst.client.http.calls), 1)
@@ -55,7 +55,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     failures.append(type(exc).__name__)
 
             svc.on("INTERACTION_CREATE", manual)
-            await inst.client.on_interaction_create({"id": "I", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertEqual(
                 [c[2]["json"]["code"] for c in inst.client.http.calls], [0]
@@ -107,7 +107,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_auto_ack_before_start_returns_ownership(self):
         async with fixture.service() as (svc, _, inst):
-            await inst.client.on_interaction_create({"id": "I", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             state = svc.states.get(svc.routes.route_of("A").robot_key)
             await svc.event_bus.stop()
             self.assertFalse(state.in_use)
@@ -311,14 +311,14 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
 
             inst.client.http.on_request = hold
-            await inst.client.on_interaction_create({"id": "I1", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I1", "type": 12})
             await entered.wait()
-            await inst.client.on_interaction_create({"id": "I2", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I2", "type": 12})
             self.assertEqual(svc.event_bus.status()["pending_acks"], 1)
             self.assertEqual(svc.event_bus.status()["dropped_acks"], 1)
             release.set()
             await asyncio.gather(*list(svc.event_bus._tasks))
-            await inst.client.on_interaction_create({"id": "I2", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I2", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertEqual(len(inst.client.http.calls), 2)
             self.assertEqual(svc.event_bus.status()["pending_acks"], 0)
@@ -454,7 +454,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             svc.on("GROUP_MEMBER_ADD", slow)
             await inst.client.on_group_member_add({"id": "E", "group_openid": "G"})
             await started.wait()
-            await inst.client.on_interaction_create({"id": "I", "type": 11})
+            await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertEqual(len(inst.client.http.calls), 1)
             self.assertEqual(svc.event_bus.status()["handler_timeouts"], 1)

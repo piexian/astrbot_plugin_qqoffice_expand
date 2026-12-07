@@ -59,8 +59,8 @@
   },
   "interaction_auto_ack": {
     "type": "bool",
-    "description": "互动事件自动应答",
-    "hint": "仅按钮和快捷菜单在 3 秒内按来源机器人自动 code=0 应答；需自定义应答内容时关闭",
+    "description": "快捷菜单自动应答",
+    "hint": "仅为 type=12 快捷菜单在 3 秒内应答 code=0；如需手动应答请关闭",
     "default": true
   },
   "event_handler_concurrency": {
@@ -83,7 +83,7 @@
   },
   "interaction_ack_concurrency": {
     "type": "int",
-    "description": "自动应答并发上限",
+    "description": "快捷菜单自动应答并发上限",
     "hint": "达到上限跳过新增自动 ACK 并计数；已有应答保留",
     "default": 128
   },

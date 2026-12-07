@@ -18,7 +18,6 @@ sys.path.insert(0, str(ROOT))
 from api.c2c import C2CAPI
 from api.group import GroupAPI
 from api.guild import GuildAPI
-from core.builders import btn
 from core.client import (generate_msg_seq, resolve_endpoint_key, execute_call,
                          upload_media_bound, material_upload_bound)
 from core.errors import QQOfficeAPIError, QQOfficeGatewayError, QQOfficeNotSupported, from_http_response
@@ -364,20 +363,16 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, 40034101)
         self.assertEqual(len(http.requests), 0)
 
-    async def test_interaction_types_and_button_modal(self):
+    async def test_interaction_bus_excludes_native_buttons(self):
         bus = EventBus()
-        acked = []
-        async def ack(view, iid):
-            acked.append(iid)
-        bus.set_ack_caller(ack)
-        for kind in (11, 12, 13, 14, 15, 16, 18, 19, 20):
-            event = normalize_event("interaction_create", {"d": {"id": str(kind), "type": kind}})
-            event.source = None   # 无来源时不自动应答（也不会崩）
-            await bus.emit(event)
+        received = []
+        bus.on_any(lambda event: received.append(event.raw["type"]))
+        kinds = (12, 13, 14, 15, 16, 18, 19, 20)
+        for kind in (11, *kinds):
+            await bus.emit(normalize_event("interaction_create", {"d": {"id": str(kind), "type": kind}}))
         await asyncio.gather(*bus._tasks)
-        self.assertEqual(acked, [])   # 无来源不 ACK
-        self.assertEqual(btn("删除", "delete", type=1, modal={"content": "确认删除？"})["action"]["modal"],
-                         {"content": "确认删除？"})
+        self.assertEqual(received, list(kinds))
+        self.assertEqual(bus.auto_ack_total, 0)
 
     async def test_normalized_ids_and_default_intents(self):
         for name in ("group_member_add", "group_member_remove", "group_join_request"):

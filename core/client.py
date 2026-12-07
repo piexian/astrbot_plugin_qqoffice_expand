@@ -414,7 +414,7 @@ async def _refresh_token(
 
 
 async def send_rich_bound(svc, bound: BoundSource, *, scene, target_openid,
-                          content, markdown, keyboard, reference, media, file_type,
+                          content, markdown, reference, media, file_type,
                           msg_id, event_id, event_id_source, msg_seq, extra,
                           on_mutex) -> dict:
     """富消息入口：入口处固定 OperationContext，上传与发送全程共用。"""
@@ -478,8 +478,6 @@ async def send_rich_bound(svc, bound: BoundSource, *, scene, target_openid,
         payload["content"] = content
     if markdown:
         payload.update(markdown)
-    if keyboard:
-        payload.update(keyboard)
     if reference:
         payload.update(reference)
 

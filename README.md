@@ -24,9 +24,9 @@
 | 上传 | 群聊/单聊富媒体上传；分片预上传、分片确认与合并 |
 | 频道 | 频道与子频道、成员、身份组、权限、禁言、消息与私信、公告、精华、日程、表情表态、音频、论坛、接口授权 |
 | 管理 | 自定义菜单、指令面板、互动应答 |
-| 富消息 | `send_rich`：markdown、按钮键盘、引用回复；上传与发送在同一操作上下文内完成 |
+| 富消息 | `send_rich`：Markdown 和引用回复；上传与发送在同一操作上下文内完成 |
 | 通用调用 | `call()` 访问任意官方端点：端点频控、主动消息配额、被动回复窗口与自动降级、token/频控自动重试、网关错误页识别、错误码排查建议 |
-| 扩展事件 | 全局与实例两级订阅；事件带不可变来源；按钮/快捷菜单 3 秒内自动应答 |
+| 扩展事件 | 全局与实例两级订阅；事件带不可变来源；仅快捷菜单由扩展在 3 秒内自动应答 |
 | 引用索引 | REFIDX 按机器人身份持久化，全局容量上限 |
 | 诊断 | `/qqoffice_status` 查看实例、身份、挂载、订阅、频控与事件处理状态 |
 
@@ -39,6 +39,8 @@
 | botpy | 1.2.1 | AstrBot 自带，无需单独安装 |
 
 仅支持 QQ 官方机器人适配器：`qq_official`（WebSocket）与 `qq_official_webhook`（Webhook），实例数量不限。
+
+消息按钮需要原生支持 `Button`、`ActionRow` 和 `@filter.button_action` 的宿主，已核对 AstrBot v4.29.4、v4.30.0。旧宿主没有原生按钮时，本扩展不提供替代实现。
 
 ## 安装
 
@@ -56,7 +58,9 @@
 
 ### 发现与绑定
 
-消费方通过 `get_registered_star` 按插件名找到本插件，再取 `get_service(api_version=1)` 公开门面。AstrBot 不保证插件加载顺序，标准做法是在 `initialize()` 里先尝试绑定，再在加载广播里重试。**不要在 `initialize()` 里阻塞等待**，否则会卡住后续插件加载。
+消费方通过 `get_registered_star` 找到本插件，再用 `get_service(2)` 取得门面。`get_service()` 默认返回 v2；显式请求 v1 会抛 `unsupported_version`。不使用按钮的消费者只需更新版本参数；使用 `btn`、`kb` 或专用 `keyboard=` 的代码请迁移到 AstrBot 原生按钮。
+
+AstrBot 不保证插件加载顺序。在 `initialize()` 里先尝试绑定，再在加载广播里重试，不要阻塞等待。
 
 ```python
 from astrbot.api import logger
@@ -80,7 +84,7 @@ class MyPlugin(Star):
         if not callable(getter):
             return False                    # unsupported_api：需升级提供者
         try:
-            service = getter(api_version=1)   # 不兼容时抛 code=unsupported_version
+            service = getter(api_version=2)   # 不兼容时抛 code=unsupported_version
         except RuntimeError as exc:
             logger.warning("无法接入 qqoffice SDK：%s", getattr(exc, "code", "sdk_error"))
             return False
@@ -92,7 +96,7 @@ class MyPlugin(Star):
         self._unbind()      # 服务重载后是新实例（instance_id 不同）：先解绑旧订阅
         self.qq = service
         self._unsubs.append(
-            self.qq.on("INTERACTION_CREATE", self._on_button))  # 全局订阅
+            self.qq.on("INTERACTION_CREATE", self._on_menu))  # 全局订阅
         return True
 
     def _unbind(self):
@@ -123,30 +127,21 @@ class MyPlugin(Star):
     async def terminate(self):
         self._unbind()
 
-    async def _on_button(self, ev):
-        # 仅处理按钮/快捷菜单（type=11/12）；反馈、授权等互动不自动回复。
-        interaction_type = ev.raw.get("type") or (ev.raw.get("data") or {}).get("type")
-        if interaction_type not in (11, 12):
-            return
-        # 仅处理有群/C2C 回复目标的互动（频道按钮无此被动回复通道）。
-        if ev.scene not in ("group", "c2c"):
-            return
-        if not (ev.interaction_id and (ev.group_openid or ev.user_openid)):
-            return
-        qq = self.qq.for_event(ev)   # 绑定来源机器人（代次核验 + 事件目标）
-        await qq.send_rich(content="已收到按钮操作")
+    async def _on_menu(self, ev):
+        if ev.raw.get("type") == 12 and ev.user_openid and ev.payload_id:
+            await self.qq.for_event(ev).send_rich(content="已收到快捷菜单操作")
 ```
 
 ### 服务状态与生命周期
 
 ```python
 status = service.get_status()
-# {"api_version": 1, "instance_id": "…本次加载唯一", "state": "ready",
+# {"api_version": 2, "instance_id": "…本次加载唯一", "state": "ready",
 #  "ready": True, "reason": None,
 #  "instances": {"qq_sales": {"adapter": "qq_official", "mode": "ws",
 #      "appid": "…", "environment": "production", "generation": 1,
 #      "transport_ready": True, "closing": False, …}}}
-cap = service.capabilities()   # {"api_version": 1, "features": ["qq.instance", …]}
+cap = service.capabilities()   # {"api_version": 2, "features": ["qq.instance", …]}
 ```
 
 - `state` 取值为 initializing / ready / unavailable / closing / closed，`ready` 仅在 state 为 ready 时为真。服务就绪与平台连接就绪是两回事，平台是否可用看 `instances` 中的 `transport_ready` 和 `closing`。
@@ -190,12 +185,25 @@ await qq.send_rich(markdown=service.md("签到成功"))
 
 ```python
 qq = service.for_event(event)
-await qq.send_rich(
-    markdown=service.md("# 签到成功\n积分 **50**"),
-    keyboard=service.kb().row(service.btn("签到", data="/签到", enter=True)).build(),
-)
+await qq.send_rich(markdown=service.md("# 签到成功\n积分 **50**"))
 await qq.send_rich(content="收到",
                    reference=service.reference(service.ref_from_event(event)))
+```
+
+消息按钮用 AstrBot 消息链发送，在插件类里用 `@filter.button_action` 接收点击。本体负责 ACK 和按钮回复；`for_event` 不从原生点击推断回复目标或被动 `msg_id`。
+
+```python
+from astrbot.api.event import filter
+from astrbot.api.message_components import ActionRow, Button
+
+@filter.command("签到面板")
+async def show_checkin(self, event):
+    button = Button(id="checkin", label="签到", action=Button.CallbackAction())
+    yield event.chain_result([ActionRow(buttons=[button])])
+
+@filter.button_action("checkin")
+async def on_checkin(self, event):
+    yield event.plain_result("签到成功")
 ```
 
 `ref_from_event` 也支持 AstrBot 原生消息：从本体保留的原始 payload（`message.raw_data`）提取 msg_idx，按机器人命名空间入库。适配器已重载的旧事件不会从新机器人的命名空间取引用。
@@ -245,7 +253,7 @@ unsub()                                                               # 卸载�
 
 | 配置项 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `interaction_auto_ack` | bool | true | 按钮/快捷菜单（type=11/12）自动以 code=0 应答；需要自定义应答结果时关闭 |
+| `interaction_auto_ack` | bool | true | 仅快捷菜单（type=12）自动应答 code=0；需要手动应答时关闭 |
 | `interaction_ack_concurrency` | int | 128 | 同时进行的自动应答上限，超出时跳过并计数 |
 | `event_handler_concurrency` | int | 16 | 同时运行的订阅回调上限，自动应答不占此名额 |
 | `event_queue_size` | int | 1024 | 等待执行的回调上限，满时拒绝新增并计数 |
@@ -280,8 +288,8 @@ unsub()                                                               # 卸载�
 
 ### 互动应答
 
-- 自动与手动应答共用 `(机器人身份, interaction_id)` 资格，同一互动只能应答一次，重复调用抛 `QQOfficeDuplicateAck`。
-- 开启 `interaction_auto_ack` 时，按钮/快捷菜单的手动应答必然重复；需要自定义 code 请关闭自动应答。
+- 快捷菜单的自动与手动应答共用 `(机器人身份, interaction_id)` 资格，同一互动只能应答一次，重复调用抛 `QQOfficeDuplicateAck`。
+- 快捷菜单（type=12）默认由扩展自动应答。需要自定义 code 时关闭 `interaction_auto_ack`，在订阅者中调用 `qq.manage.interaction_ack`。消息按钮（type=11）只走 AstrBot 原生回调；其余互动只分发，不自动应答。
 - 官方明确拒绝时释放资格，可以重新应答；网络结果未知时保留去重，不会重复应答。
 
 ### 事件处理
@@ -324,12 +332,12 @@ unsub()                                                               # 卸载�
 | # | 能力 | 步骤 | 预期 |
 | --- | --- | --- | --- |
 | 1 | 实例路由 | 双实例环境分别调用 `service.instance(id).group.info(...)` | 各自返回对应机器人视角的群信息 |
-| 2 | 事件来源 | 双实例各点一次按钮 | 订阅者收到 2 个事件，`source.platform_id` 不同，各自应答 |
+| 2 | 事件来源 | 双实例各点一次快捷菜单 | 订阅者收到 2 个事件，`source.platform_id` 不同，各自应答 |
 | 3 | 禁用实例 | 在面板禁用一台后立即调用 | 立即抛 `InstanceUnavailable`，其他实例正常 |
 | 4 | 同 ID 重载 | 重载适配器后用旧的长期视图调用 | 正常跟随；旧事件抛 `StaleSourceEvent` |
 | 5 | 改绑 AppID | 同一 ID 改 AppID 后用旧视图调用 | 抛 `InstanceIdentityChanged` |
 | 6 | 配额共享 | 同 AppID 两个实例交替发被动回复 | 群聊第 6 次降级，计数不因重载清零 |
-| 7 | 富消息 | `send_rich` 发送 markdown + 键盘 | 群内渲染正常 |
+| 7 | 富消息 | `send_rich` 发送 Markdown | 群内渲染正常 |
 | 8 | 引用回复 | `reference(service.ref_from_event(event))` | 引用气泡正常，按身份隔离 |
 | 9 | 沙箱 | Webhook 配置 `is_sandbox` | 该实例身份为 sandbox，与生产实例配额分开 |
 | 10 | intents 拒断 | 未开通权限时订阅成员事件 | 仅该实例降级保连，其他实例不受影响 |
@@ -340,7 +348,7 @@ unsub()                                                               # 卸载�
 astrbot_plugin_qqoffice_expand/
 ├── main.py                # 插件入口：服务装配、实例与事件视图、send_rich、诊断指令
 ├── core/
-│   ├── plugin_service.py  # SDK v1 公开门面：状态、生命周期、绑定入口
+│   ├── plugin_service.py  # SDK v2 公开门面：状态、生命周期、绑定入口
 │   ├── routing.py         # 多实例路由：本体索引桥接、身份与代次、共享状态、被动窗口与序号
 │   ├── client.py          # 调用通道：操作上下文、额度预留、频控、重试、错误标准化
 │   ├── events.py          # 事件总线、适配器补丁挂载、自动应答
@@ -350,7 +358,7 @@ astrbot_plugin_qqoffice_expand/
 │   ├── ratelimit.py       # 端点令牌桶 + 主动消息三级配额
 │   ├── refstore.py        # REFIDX 引用索引与 file_info 缓存
 │   ├── media.py           # 媒体来源归一、AMR 剥头、图片尺寸解析
-│   ├── builders.py        # md / kb / btn / reference / md_image 构建器
+│   ├── builders.py        # md / reference / md_image 构建器
 │   ├── registry.py        # 命名方法注册表
 │   ├── errors.py          # 异常类型与错误码建议
 │   ├── auth.py            # 适配器名称与域名解析

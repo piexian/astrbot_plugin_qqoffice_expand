@@ -59,13 +59,13 @@ await qq.invoke("manage.me")
 await svc.for_event(event).send_rich(content="收到")
 
 # 扩展事件：每个事件携带不可变的 source。
-async def on_button(ev):
+async def on_interaction(ev):
     qq = svc.for_event(ev)
     # qq 已绑定来源；低层 call 不隐式补充消息回复参数。
 
 # 全实例订阅与单实例订阅语义明确。
-unsubscribe_all = svc.on("INTERACTION_CREATE", on_button)
-unsubscribe_one = svc.instance("qq_sales").on("INTERACTION_CREATE", on_button)
+unsubscribe_all = svc.on("INTERACTION_CREATE", on_interaction)
+unsubscribe_one = svc.instance("qq_sales").on("INTERACTION_CREATE", on_interaction)
 ```
 
 根服务只暴露实例查询、事件订阅、构建器和状态查询，不暴露无目标的 `call/group/c2c/guild/manage/send_rich`。即使当前只有一个实例，主动调用也明确选实例，后续添加机器人不会改变原调用含义。
@@ -141,6 +141,8 @@ scoped_any[(platform_id, robot_key)]
 ```
 
 单事件只合并上述四组的相关订阅者，开销为 O(H)，H 是实际要调用的订阅者数，不遍历其他机器人。实例级订阅随同身份重载继续生效，改绑身份后不转移给新机器人；全局订阅接收全部带来源的事件。
+
+WS 与 Webhook 在已有连接或登录后新建的 parser 上分流，把消息按钮（11）原样交回宿主，不进扩展总线。其他互动把原始 payload 交给扩展回调；只有快捷菜单（12）默认自动应答。
 
 自动及手动 ACK 共用 `(robot_key, interaction_id)` 资格：自动任务排队前预留并持有状态，公开调用重复时抛 `QQOfficeDuplicateAck`。开启自动应答时固定 code=0；自定义结果应关闭。明确拒绝退资格，结果未知保留去重。
 

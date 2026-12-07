@@ -18,7 +18,7 @@
 
 | 能力 | 插件入口 | 契约与官方来源 |
 | --- | --- | --- |
-| 普通与富消息 | `c2c.send`、`group.send`、`qq.send_rich` | [C2C](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：保留现有封装，支持 Markdown、键盘和引用字段 |
+| 普通与富消息 | `c2c.send`、`group.send`、`qq.send_rich` | [C2C](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：保留现有封装，支持 Markdown 和引用；原始字段可通过 `call` 或 `extra` 传入 |
 | 撤回 | `c2c.recall`、`group.recall` | [单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)、[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)：10 QPS，2 分钟内；群管理员可撤普通成员消息 |
 | 输入状态、互动召回 | `c2c.input_notify`、`c2c.wakeup` | 复用单聊发送接口；输入状态最长 60 秒，keepalive 句柄由调用方取消 |
 | 独立流式分片 | `c2c.stream_send` | [stream_messages](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html)：50 QPS，`index` 从 0 递增，结束片 `input_state=10`；首片响应 `id` 用作续片 `stream_msg_id` |
@@ -86,9 +86,9 @@ AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 
 
 `manage.panel_list/create/get/update/delete/target` 已对应[指令面板](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_panels.post.html)：c2c/group/channel/dm 四种 scope，只有前两者能指定关联用户或群。读 30 QPM、写 10 QPM、修改关联对象 60 QPM。
 
-`INTERACTION_CREATE` 完整保留消息反馈、授权、切换模型等字段。自动应答只针对 type=11/12；其余事件仍分发，按需由调用方通过 `manage.interaction_ack` 应答。[互动事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/interaction_create.html)、[响应接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/interactions_interaction_id.put.html)。按钮二次确认用 `svc.btn(..., modal={...})`，字段进入 `action.modal`；分组标识可通过 `group_id` 传入。
+[互动事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/interaction_create.html)按原始类型分流：消息按钮（11）只走 AstrBot 的 `ButtonInteraction` 和原生 ACK；扩展订阅保留其他互动的原始字段，仅为快捷菜单（12）自动调用[应答接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/interactions_interaction_id.put.html)。
 
-自动和手动应答共用资格，重复调用抛 `QQOfficeDuplicateAck`；需要自定义 code 时关闭 `interaction_auto_ack`。明确拒绝释放资格，未知结果保留去重。
+快捷菜单的自动和手动应答共用资格，重复调用抛 `QQOfficeDuplicateAck`；需要自定义 code 时关闭 `interaction_auto_ack`。明确拒绝释放资格，未知结果保留去重。
 
 ## 事件补丁与边界
 
@@ -135,7 +135,7 @@ async def reply_in_guild_dm(qq, dm_guild_id, message_id, content):
 示例中的 `qq = service.instance(id)` 或 `qq = service.for_event(event)` 需先绑定；
 根服务 `service` 只提供构建器、全局订阅、实例查询与状态，不直接调用接口。
 
-## 服务门面（SDK v1）
+## 服务门面（SDK v2）
 
 其他插件通过原生注册表发现本插件并取得公开服务门面：
 
@@ -143,20 +143,20 @@ async def reply_in_guild_dm(qq, dm_guild_id, message_id, content):
 meta = context.get_registered_star("astrbot_plugin_qqoffice_expand")
 if meta and meta.activated and meta.star_cls is not None \
         and callable(getattr(meta.star_cls, "get_service", None)):
-    service = meta.star_cls.get_service(api_version=1)   # 不兼容时抛 unsupported_version
+    service = meta.star_cls.get_service(api_version=2)   # 不兼容时抛 unsupported_version
     status = service.get_status()   # 同步本地快照：无网络、不 refresh 路由
 ```
 
 - `get_status()`：`{api_version, instance_id, state, ready, reason, instances}`；
   `state` 为 initializing/ready/unavailable/closing/closed，根服务就绪与
   平台连接就绪分开（`instances` 快照只含安全字段，无 token/secret/config）。
-- `capabilities()`：`{api_version: 1, features: [qq.instance, qq.events,
+- `capabilities()`：`{api_version: 2, features: [qq.instance, qq.events,
   qq.rich_message, qq.group, qq.c2c, qq.guild, qq.manage]}`，实现支持 ≠
   账号已获平台权限。
 - `await wait_ready(timeout)`：成功返回状态快照，超时抛 `TimeoutError`，
   closing/closed 抛 `code="service_closed"` 的 RuntimeError。
 - 委托入口：`instance(id)`、`for_event(event)`、`on(event_type, handler)`、
-  `on_any(handler)`、`md/kb/btn/reference/md_image`、`ref_from_event(event)`；
+  `on_any(handler)`、`md/reference/md_image`、`ref_from_event(event)`；
   业务调用一律经绑定视图，门面不透传任意属性，无根级 send_rich/group。
 - 生命周期：插件 terminate 开始即拒绝新业务（closing），清理后永久 closed；
   重载后新服务 `instance_id` 不同。旧入口 `star_cls.ready/status()/wait_ready()`
