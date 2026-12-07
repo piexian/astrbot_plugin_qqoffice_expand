@@ -28,20 +28,33 @@ def capture_response_status(http_module):
         yield {}
         return
     state = _state(http_module)
-    if state["users"] == 0:
+    installed = state["installed"]
+    if state["users"] == 0 or not getattr(installed, "_qqoffice_success_body", False):
+        # 升级仍在使用的旧观察器时保留其前驱，让最后退出的调用正确还原。
+        if original is installed:
+            original = state["previous"]
         current = state["current"]
 
         async def observed(response):
+            captured = current.get()
+            return_body = (
+                captured is not None and captured.get("return_success_body") and 200 <= response.status < 300
+            )
             try:
                 result = await original(response)
             except Exception as exc:
-                captured = current.get()
                 if captured is not None:
                     captured["status"] = response.status
                     captured["headers"] = response.headers
+                sdk_error = type(exc).__module__ == "botpy.errors"
+                accepted = getattr(http_module, "HTTP_OK_STATUS", (response.status,))
+                missing_message = isinstance(exc, KeyError) and exc.args == ("message",)
+                if return_body and response.status not in accepted and (sdk_error or missing_message):
+                    # botpy 会把不在其成功状态列表里的 2xx 当作错误响应。
+                    return await response.read()
                 if (
                     captured is not None
-                    and type(exc).__module__ == "botpy.errors"
+                    and sdk_error
                     and response.status >= 400
                 ):
                     captured["body"] = await response.text()
@@ -49,11 +62,15 @@ def capture_response_status(http_module):
                         response.status, captured["body"], response.headers
                     )
                 raise
-            captured = current.get()
             if captured is not None:
                 captured["status"] = response.status
+                if return_body:
+                    # SDK 的字符串可能是原文，也可能是已解码的 JSON 标量。
+                    captured["headers"] = response.headers
+                    return await response.read()
             return result
 
+        observed._qqoffice_success_body = True
         state["previous"] = original
         state["installed"] = observed
         http_module._handle_response = observed

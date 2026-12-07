@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import re as _re
 import time
 from dataclasses import replace
@@ -334,15 +335,14 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
     # —— 出站引用入库（带身份前缀）；预留默认归宿为已消耗 ——
     if isinstance(result, dict) and is_send and scene and target:
         refstore.record_outbound(f"{prefix}|{scene}", target, result)
-    return result if isinstance(result, (dict, list)) else {}
+    return result
 
 
 async def _dispatch(http, method: str, full_path: str, params: dict | None,
                     payload: dict | None) -> dict | list:
     """通过当前 botpy BotHttp 发请求；保留原错误标准化与空响应区分。
 
-    SDK 对 200/204 空响应和超时都返回 None；超时/网关错误在这里按
-    captured 状态区分并抛 QQOfficeGatewayError（写操作由上层裁决不重放）。
+    仅本次扩展调用取完整的 2xx 正文解码；没有完成响应时保留结果未知语义。
     写操作临时禁用 botpy 内部的 ConnectionReset 自动重发（结果未知不重放
     是插件语义，SDK 递归重试会绕过它）。
     """
@@ -364,8 +364,12 @@ async def _dispatch(http, method: str, full_path: str, params: dict | None,
     sdk_retry_time = 2 if method in _WRITE_METHODS else 0
     try:
         with capture_response_status(botpy_http) as captured:
+            captured["return_success_body"] = True
             result = await http.request(route, retry_time=sdk_retry_time, **kwargs)
     except Exception as exc:
+        if 200 <= captured.get("status", 0) < 300:
+            trace_id = captured.get("headers", {}).get("x-tps-trace-id")
+            raise QQOfficeGatewayError(captured["status"], trace_id, "成功响应读取或解码失败") from exc
         if captured.get("body") is not None:
             # 跨重载 wrapper 的异常类属于旧模块，使用原响应重新标准化。
             err = qo_errors.from_http_response(
@@ -376,14 +380,31 @@ async def _dispatch(http, method: str, full_path: str, params: dict | None,
         if err is None:
             raise
         raise err from exc
-    if result is None:
-        if 200 <= captured.get("status", 0) < 300:
+    return _decode_success(result, captured)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"非法 JSON 常量：{value}")
+
+
+def _decode_success(result, captured: dict) -> dict | list:
+    status = captured.get("status")
+    trace_id = captured.get("headers", {}).get("x-tps-trace-id")
+    if isinstance(result, bytes) and status is not None and 200 <= status < 300:
+        if not result:
             return {}
-        raise QQOfficeGatewayError(504, None, "botpy 请求超时或重试耗尽（返回空）")
-    if (isinstance(result, dict) and isinstance(result.get("code"), int)
-            and result["code"] > 0 and result.get("message")):
-        raise qo_errors.from_http_response(400, result)
-    return result if isinstance(result, (dict, list)) else {}
+        try:
+            result = json.loads(result, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError) as exc:
+            raise QQOfficeGatewayError(status, trace_id, "成功响应正文不是有效 JSON") from exc
+    elif result is None or result == "" or result == b"":
+        raise QQOfficeGatewayError(504, trace_id, "botpy 未返回可确认的完整响应（超时或重试耗尽）")
+
+    if not isinstance(result, (dict, list)):
+        raise QQOfficeGatewayError(status or 502, trace_id, "成功响应的 JSON 顶层必须是对象或数组")
+    if isinstance(result, dict) and type(result.get("code")) is int and result["code"] > 0:
+        raise qo_errors.from_http_response(status or 400, result)
+    return result
 
 
 def _record_error(state: RobotState, exc: Exception) -> None:
