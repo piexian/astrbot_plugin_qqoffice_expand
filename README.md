@@ -35,12 +35,12 @@
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
 | Python | >= 3.12 | 与 AstrBot 基线一致 |
-| AstrBot | 4.28.0-beta.1（commit `2aec78272cb8`）验证通过 | 多实例路由依赖 platform manager 的运行实例索引等内部结构；未验证的后续版本不作承诺 |
+| AstrBot | 4.29.4、4.30.0 | 这两个版本的本地回归覆盖了 WS 和 Webhook 适配器 |
 | botpy | 1.2.1 | AstrBot 自带，无需单独安装 |
 
 仅支持 QQ 官方机器人适配器：`qq_official`（WebSocket）与 `qq_official_webhook`（Webhook），实例数量不限。
 
-消息按钮需要原生支持 `Button`、`ActionRow` 和 `@filter.button_action` 的宿主，已核对 AstrBot v4.29.4、v4.30.0。旧宿主没有原生按钮时，本扩展不提供替代实现。
+消息按钮由 AstrBot 的 `Button`、`ActionRow` 和 `@filter.button_action` 处理。旧宿主没有原生按钮时，本扩展不提供替代实现。
 
 ## 安装
 
@@ -191,6 +191,8 @@ await qq.send_rich(content="收到",
                    reference=service.reference(service.ref_from_event(event)))
 ```
 
+群和单聊可通过 `send_rich(extra=...)` 发送图文卡片；群 @全体可直接使用 QQ 的文本标签。见[图文卡片与群提醒](docs/API_COVERAGE.md#图文卡片与群提醒)。
+
 消息按钮用 AstrBot 消息链发送，在插件类里用 `@filter.button_action` 接收点击。本体负责 ACK 和按钮回复；`for_event` 不从原生点击推断回复目标或被动 `msg_id`。
 
 ```python
@@ -337,7 +339,7 @@ unsub()                                                               # 卸载�
 | 3 | 禁用实例 | 在面板禁用一台后立即调用 | 立即抛 `InstanceUnavailable`，其他实例正常 |
 | 4 | 同 ID 重载 | 重载适配器后用旧的长期视图调用 | 正常跟随；旧事件抛 `StaleSourceEvent` |
 | 5 | 改绑 AppID | 同一 ID 改 AppID 后用旧视图调用 | 抛 `InstanceIdentityChanged` |
-| 6 | 配额共享 | 同 AppID 两个实例交替发被动回复 | 群聊第 6 次降级，计数不因重载清零 |
+| 6 | 配额共享 | 同 AppID 的两个实例对同一条普通群消息交替群回和私回原发送者 | 共用 5 次；第 6 次私回报错，不改发主动私信 |
 | 7 | 富消息 | `send_rich` 发送 Markdown | 群内渲染正常 |
 | 8 | 引用回复 | `reference(service.ref_from_event(event))` | 引用气泡正常，按身份隔离 |
 | 9 | 沙箱 | Webhook 配置 `is_sandbox` | 该实例身份为 sandbox，与生产实例配额分开 |

@@ -1,6 +1,6 @@
 # QQ 官方接口覆盖与调用约定
 
-核对日期：2026-09-05。AstrBot 源码基线：`4.28.0-beta.1` / `2aec78272cb8`；SDK：`qq-botpy 1.2.1`。
+2026-12-07 对照 QQ v2 文档核对了群回复、成员移除、消息撤回、好友资料及富消息规则。扩展复用宿主的 `qq-botpy 1.2.1` HTTP 客户端。
 
 插件提供其他插件可调用的命名接口和可卸载的适配器补丁。AstrBot 已有普通消息收发、富媒体上传、频道当前事件回复等能力；这些高层流程继续由 AstrBot 负责。SDK 已提供部分频道接口，本插件将它们统一到现有鉴权、错误处理和能力注册入口。
 
@@ -37,6 +37,25 @@ AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 
 素材图片用于 Markdown 消息：`url = (await qq.manage.material_upload("kline.png"))["url"]`，随后在 markdown content 中以 `![说明 #宽px #高px](url)` 引用；与公网图片 URL 可混用。
 
 主动配额按场景分开：[官方规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)中群聊认证主体 60/分钟、未认证 30/分钟；C2C 认证主体 10/秒、未认证 5/秒且 30/分钟。两种场景各有单关系 20/分钟、1000/天限制。频道不套用这些 QQ 私聊/群聊配额，文字子频道的 5/秒限制按子频道计数；频道可配置主动额度及私信每日额度由服务端裁决。
+
+### 图文卡片与群提醒
+
+群聊和单聊都支持 `msg_type=8` 的图文卡片。`title` 为 1–50 个字符，`description` 为 1–200 个字符；跳转地址和图片地址均须使用 HTTPS，分别不超过 1024 个字符。
+
+```python
+card = {
+    "type": "tuwen",
+    "content": {
+        "title": "活动安排",
+        "description": "查看本周活动时间和报名方式",
+        "url": "https://example.com/events",
+        "pic_url": "https://example.com/events.png",
+    },
+}
+await service.for_event(event).send_rich(extra={"msg_type": 8, "card": card})
+```
+
+群文本和 Markdown 可使用 `<qqbot-at-everyone />` 提醒全体成员。机器人本身必须是群管理员，每个群每个自然日限发一次；这与开发者管理群的 50 次被动回复额度是两条不同的规则。见[群聊文本交互](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html)。
 
 ## 群管理
 
@@ -97,6 +116,7 @@ AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 
 - QQ 群加入、退出、申请事件的 `member_openid` 会归一到 `ev.member_openid`。
 - 频道创建/变更/删除的 `d.id` 是频道 ID；子频道对应事件的 `d.id` 是子频道 ID。原始字段完整保存在 `ev.raw`，SDK 包装对象仍保留在 `ev.obj`。
 - 频道用户归一为 `ev.user_id`；表态和撤回等目标消息归一为 `ev.message_id`。撤回从嵌套 `message` 读取频道、作者和消息 ID；网关最外层 ID 独立保留为 `payload_id`。
+- 群事件下发 `union_group_openid` 时，可用它关联已绑定的第三方应用；调用群接口仍用 `group_openid`。普通消息的昵称和头像从宿主保留的 `author` 字段读取。
 - 补丁同时覆盖已有 WS state 和 Webhook helper 缓存的 state；重复挂载不叠加，卸载恢复本插件拥有的处理器与 parser。
 - 新增频道成员、普通频道消息/撤回、私信撤回、论坛、开放论坛、音频和音视频成员事件。频道扩展位按专属订阅者启用，`on_any` 不自动申请全部私域权限；首次订阅后需让 WS 重连或重载适配器，identify 才会携带新位。权限降级不剔除 AstrBot 已有的 1<<12、1<<25、1<<30。
 - 事件位以[官方 Intents 总表](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/payload.html)为基线；[开放论坛](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/open_forum.html)和[音视频成员事件](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/role/audio_or_live_channel_member.html)另由独立页面与 SDK 核对。
@@ -166,19 +186,11 @@ if meta and meta.activated and meta.star_cls is not None \
 
 ## 验证
 
-在隔离临时环境（bwrap 禁网、代码依赖只读、数据仅 /tmp）中执行，HTTP 均为模拟，
-未连接真实 QQ 机器人接口：
+在安装了 AstrBot 和 `qq-botpy` 的 Python 3.12 环境中，从插件根目录逐个运行测试脚本。涉及 HTTP 的测试使用本机回环服务或内存中的响应，不需要机器人凭据。
 
 ```sh
-python3 -B tests/offline_test.py
-python3 -B tests/routing_test.py
-python3 -B tests/api_contract_test.py
-python3 -B tests/intents_patch_test.py
-python3 -B tests/integration_test.py
-python3 -B tests/main_assembly_test.py
-python3 -B tests/sdk_service_test.py
+set -e
+for test in tests/*_test.py; do
+    python -B "$test"
+done
 ```
-
-以上为本次 N 实例版本的离线契约/路由/生命周期/真实 Main 装配检查；模拟 HTTP
-不代表真实机器人已取得接口权限，未执行线上群管理联调（无凭据，见
-README 顶部边界说明）。
