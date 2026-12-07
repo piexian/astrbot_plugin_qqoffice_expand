@@ -411,13 +411,13 @@ async def test_shared_quota_and_gc():
     v1, v2 = svc.instance_view("a1"), svc.instance_view("a2")
     await v1.group.send("G1", "hi", msg_id="M1")
     state = svc.routes.state_for(svc.routes.route_of("a1").robot_key)
-    t("同身份共享被动窗口", state.windows._records[("group", "G1", "M1")][1] == 1)
+    t("同身份共享被动窗口", state.windows._records[("group", "G1", "M1")].count == 1)
     await v2.group.send("G1", "hi", msg_id="M1")
-    t("第二实例沿用同一计数", state.windows._records[("group", "G1", "M1")][1] == 2)
+    t("第二实例沿用同一计数", state.windows._records[("group", "G1", "M1")].count == 2)
     # 禁用一实例不清状态
     manager._inst_map.pop("a1")
     svc.routes.refresh_all()
-    assert state.windows._records[("group", "G1", "M1")][1] == 2
+    assert state.windows._records[("group", "G1", "M1")].count == 2
     t("禁用实例不清除未过期计数", True)
     await svc.patcher.stop()
 

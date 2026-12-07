@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import Callable
 
 from astrbot.api import AstrBotConfig, logger
@@ -33,9 +34,11 @@ from .core.client import execute_call, send_rich_bound, upload_media_bound, mate
 from .core.errors import QQOfficeNotSupported, QQOfficeRoutingError
 from .core.events import (
     EVENT_ID_SCOPES,
+    MESSAGE_SCENES,
     AdapterPatcher,
     EventBus,
     QQOfficeEvent,
+    observe_message,
 )
 from .core.plugin_service import (
     SERVICE_API_VERSION,
@@ -118,11 +121,17 @@ class Main(Star):
             if isinstance(entry, dict) and entry.get("appid"):
                 certified_map[str(entry["appid"])] = bool(entry.get("certified", False))
 
+        admin_groups: dict[str, set[str]] = {}
+        for entry in cfg.get("developer_admin_groups") or []:
+            if isinstance(entry, dict) and entry.get("appid") and entry.get("group_openid"):
+                admin_groups.setdefault(str(entry["appid"]), set()).add(str(entry["group_openid"]))
+
         def _make_state(robot_key: RobotKey):
             certified = certified_map.get(
                 robot_key.appid, bool(cfg.get("certified_bot", False))
             )
-            return RobotState(robot_key, rate_limiter=RateLimiter(certified_bot=certified))
+            return RobotState(robot_key, rate_limiter=RateLimiter(certified_bot=certified),
+                              developer_admin_groups=frozenset(admin_groups.get(robot_key.appid, ())))
 
         self.states = RobotStates(factory=_make_state)
         self.routes = RouteCore(
@@ -200,30 +209,44 @@ class Main(Star):
         事件目标（send_rich 无需再传 event）；扩展事件用不可变来源。"""
         if self.routes is None:
             raise QQOfficeNotSupported("插件尚未完成 initialize")
+        window = None
         if isinstance(event, QQOfficeEvent):
             source: EventSource | None = getattr(event, "source", None)
             if source is None:
                 raise QQOfficeNotSupported(
                     "该扩展事件未携带来源（由旧版挂载产生），请重载本插件以重建挂载"
                 )
-            view = BoundView(self, BoundSource.from_event_source(source))
-            view.set_event_target(*_resolve_ext_event_target(event))
-            return view
-        platform_id = event.get_platform_id()
-        bot = getattr(event, "bot", None)
-        if bot is not None:
-            # 来源核验必须针对本体当前对象：本地缓存可能落后于本体索引。
-            route = self.routes.ensure_current_route(platform_id)
-            if route.client is not bot:
-                raise QQOfficeRoutingError(
-                    f"事件来源 client 已不是 {platform_id!r} 的当前实例"
+            bound = BoundSource.from_event_source(source)
+            target = _resolve_ext_event_target(event)
+            if event.type in MESSAGE_SCENES:
+                route = self.routes.resolve_current(bound)
+                window = observe_message(
+                    self.routes.state_for(route.robot_key).windows, MESSAGE_SCENES[event.type],
+                    event.raw, target=target[1], msg_id=target[2],
+                    sender=event.user_openid or event.member_openid,
+                    received_at=event.timestamp or event.received_at,
                 )
-            robot_key = route.robot_key
         else:
+            platform_id = event.get_platform_id()
+            bot = getattr(event, "bot", None)
             route = self.routes.ensure_current_route(platform_id)
-            robot_key = route.robot_key
-        view = BoundView(self, BoundSource(platform_id, robot_key, source_client=bot))
-        view.set_event_target(*_resolve_event_target(event))
+            if bot is not None and route.client is not bot:
+                raise QQOfficeRoutingError(f"事件来源 client 已不是 {platform_id!r} 的当前实例")
+            bound = BoundSource(platform_id, route.robot_key, source_client=bot)
+            target = _resolve_event_target(event)
+            if target[0] in ("group", "c2c"):
+                mo = event.message_obj
+                window = observe_message(
+                    self.routes.state_for(route.robot_key).windows, target[0],
+                    getattr(mo, "raw_message", None), target=target[1], msg_id=target[2],
+                    sender=getattr(getattr(mo, "sender", None), "user_id", None),
+                    received_at=getattr(mo, "timestamp", None),
+                )
+        if window is not None:
+            bound = replace(bound, reply_window=window)
+            target = (window.scene, window.target, window.msg_id, *target[3:])
+        view = BoundView(self, bound)
+        view.set_event_target(*target)
         return view
 
     # ---------------- 协调任务 / 清理 ----------------
@@ -374,7 +397,7 @@ class Main(Star):
             return cached
         # 缓存未命中：从本体保留的原始 payload 提取 msg_idx/ref 并入库
         # （本体 PatchedMessage.raw_data 是官方 d；AstrBotMessage.raw_message
-        # 即该 message 对象）。不改原生 parser、不接管原生 on_xxx。
+        # 即该 message 对象）。这里只读取消息正文。
         raw_message = getattr(event.message_obj, "raw_message", None)
         raw = getattr(raw_message, "raw_data", None)
         if raw is None and isinstance(raw_message, dict):

@@ -30,10 +30,25 @@
       }
     }
   },
+  "developer_admin_groups": {
+    "type": "template_list",
+    "description": "开发者担任群主或管理员的群",
+    "hint": "仅为符合条件的 AppID 和群 OpenID 启用每条群消息 50 次被动回复，其余群为 5 次",
+    "default": [],
+    "templates": {
+      "group": {
+        "description": "开发者管理的群",
+        "items": {
+          "appid": {"type": "string", "description": "机器人 AppID", "default": ""},
+          "group_openid": {"type": "string", "description": "群 OpenID", "default": ""}
+        }
+      }
+    }
+  },
   "auto_degrade_proactive": {
     "type": "bool",
     "description": "超窗自动降级主动消息",
-    "hint": "被动回复窗口超窗/超次时降级主动消息；关闭则超窗直接抛错",
+    "hint": "普通同场景回复超时或超次时改发主动消息；群消息私回、来源未知的私信和流式首片不降级",
     "default": true
   },
   "dot_replace": {

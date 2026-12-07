@@ -186,7 +186,7 @@ async def test_requests():
             await view.group.send("G", "reply", msg_id="M")
         except Exception:
             pass
-        count = state.windows._records.get(("group", "G", "M"), [0, 0])[1]
+        count = state.windows._records[("group", "G", "M")].count
         t("发送前失败释放被动预留", count == 0, count)
     async with service(retry_max=1) as (svc, pm, inst):
         view = svc.instance("A")
@@ -197,7 +197,7 @@ async def test_requests():
             except Exception:
                 pass
         state = svc.states.get(view.robot_key)
-        count = state.windows._records.get(("group", "G", "M"), [0, 0])[1]
+        count = state.windows._records[("group", "G", "M")].count
         t("未知写结果不重放不退款",
           len(inst.client.http.calls) == 1 and count == 1,
           {"attempts": len(inst.client.http.calls), "reserved": count})
@@ -383,7 +383,7 @@ async def test_dispatch_outcomes():
             except BaseException:
                 pass
             state = svc.states.get(view.robot_key)
-            count = state.windows._records.get(("group", "G", "M"), [0, 0])[1]
+            count = state.windows._records[("group", "G", "M")].count
             t(f"进入 SDK 后 {name} 保留预留不退款",
               len(inst.client.http.calls) == 1 and count == 1, count)
     # 未知结果写请求不重放（ACK PUT 与消息 POST）
@@ -446,7 +446,7 @@ async def test_dispatch_outcomes():
                 await view.group.send("G", "reply", msg_id="M")
             except Exception:
                 pass
-        count = state.windows._records.get(("group", "G", "M"), [0, 0])[1]
+        count = state.windows._records[("group", "G", "M")].count
         t("重试新尝试开始重置前次拒绝语义",
           count == 1 and len(inst.client.http.calls) == 2,
           (count, len(inst.client.http.calls)))
@@ -466,7 +466,7 @@ async def test_dispatch_outcomes():
                 await view.group.send("G", "reply", msg_id="M")
             except Exception:
                 pass
-        count = state.windows._records.get(("group", "G", "M"), [0, 0])[1]
+        count = state.windows._records[("group", "G", "M")].count
         t("明确拒绝后路由失效：退预留不重放", count == 0 and len(inst.client.http.calls) == 1,
           count)
     # 真实 botpy BotHttp 发送后连接重置：不重放写操作
@@ -671,20 +671,14 @@ async def test_bounded_cleanup():
     pw = PassiveWindows()
     t0 = R.time.monotonic()
     with patch.object(R.time, "monotonic", return_value=t0):
-        pw.reserve("group", "G", "M1")      # 队列到期 t0+300
-        pw.reserve("c2c", "U", "M2")        # 队列到期 t0+3600
-    # 群窗口到期：第一轮只清 group（全局预算 1）
-    with patch.object(R.time, "monotonic", return_value=t0 + 400):
-        removed = pw.prune_expired(limit=1)
-        t("PassiveWindows 全局检查预算（limit=1 最多清 1 项）", removed == 1, removed)
-        t("轮转保证另一 scene 未被同轮清除",
-          pw._records.get(PassiveWindows._key("c2c", "U", "M2")) is not None)
-    # c2c 窗口到期（3600s）：下一轮轮转清它
-    with patch.object(R.time, "monotonic", return_value=t0 + 4000):
-        removed2 = pw.prune_expired(limit=1)
-        t("后续轮次清理另一 scene", removed2 == 1
-          and pw._records.get(PassiveWindows._key("c2c", "U", "M2")) is None,
-          removed2)
+        pw.reserve("group", "G", "M1")
+    with patch.object(R.time, "monotonic", return_value=t0 + 120):
+        pw.reserve("c2c", "U", "M2")
+    t("59 分钟后两个来源都保留", pw.prune_expired(t0 + 3540) == 0)
+    removed = pw.prune_expired(t0 + 3660, limit=1)
+    t("61 分钟后只回收先到的群消息", removed == 1 and ("c2c", "U", "M2") in pw._records)
+    t("单聊同样按 60 分钟清理", pw.prune_expired(t0 + 3800, limit=1) == 1
+      and not pw._records)
     store = M.RefStore(None)
     try:
         for i in range(513):

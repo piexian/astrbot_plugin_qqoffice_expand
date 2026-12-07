@@ -84,7 +84,7 @@ t("ep default", resolve_endpoint_key("GET", "/some/new/endpoint", None) == "defa
 w = PassiveWindows()
 t("window fresh", w.check("group", "T", "m1")[0])
 for _ in range(5):
-    assert w.reserve("group", "T", "m1")
+    assert w.reserve("group", "T", "m1")[0]
 ok1, why1 = w.check("group", "T", "m1")
 t("window count cap", not ok1 and "上限" in why1)
 w.record = None  # 确认旧接口已移除

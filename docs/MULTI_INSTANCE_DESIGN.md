@@ -171,7 +171,7 @@ parser 挂载记录改为 `state -> event_name -> {original, wrapper}` 的字典
 | --- | --- | --- |
 | botpy API、token、HTTP session | 本体适配器持有；插件每次动态取得 | 本体关闭，插件不另建身份或关闭原生资源 |
 | 端点频控、主动配额 | 按 `robot_key` 共享；频道等端点继续细分目标 | 保留未过期用量，不能通过换实例或重载清零 |
-| 被动回复计数 | 按 `robot_key + scene + target + msg_id` | 窗口过期清理；同身份多连接共享 |
+| 被动回复计数 | 按 `robot_key + 来源场景 + 来源会话 + msg_id` | 同身份多连接共享；群内回复与私回原发送者使用同一预留 |
 | 引用与媒体缓存 | 全局存储，键前缀含 `robot_key` | 全插件缓存上限与 TTL，不把现有上限乘以实例数 |
 | ACK 去重 | `robot_key + interaction_id` | pending/succeeded 生命周期与 TTL |
 | intent 拒绝、补丁、连接状态 | 按运行代次 | 实例替换/移除后清理，不传播到其他实例 |
@@ -223,11 +223,12 @@ parser 挂载记录改为 `state -> event_name -> {original, wrapper}` 的字典
 
 - 环境判定按本体实际传输形态：WS 适配器构造 botClient 不传 is_sandbox，恒为 production；只有 Webhook helper 读取 config['is_sandbox']（qo_webhook_server.py）。身份的 appid 只取 inst.appid 实例属性，忽略可能已被面板修改但未重建客户端的 config 字段。
 - 客户端关闭识别同时检查 botpy is_closed 与 AstrBot WS 适配器 botClient 公开的 is_shutting_down（本体 shutdown 前置为 True）。
-- 被动窗口键为 (scene, target, msg_id)（robot_key 由 RobotState 隔离承担），过期窗口拒绝且不重置；预留/确认语义，发送结果未知按已消耗。
+- 插件在群和 C2C 的原生 parser 分发前记录消息来源，`for_event` 也从原消息绑定窗口。窗口从 QQ 消息时间起算；缺少原时间时使用本体收件时间或首次观察时间。旧视图保留原到期时间，清理后重读带时间的旧事件不会重新开窗。
+- 来源索引与计数在最后一次观察后一小时清理；发送不续期。实例按 `msg_id` 和实际目标查来源；同 ID 有多个匹配时须用 `for_event` 指明。发送前失败或 QQ 明确拒绝退回原预留，结果未知不退。
 - ACK 阶段语义：官方明确拒绝可重答；结果未知或进入 SDK 后取消按已应答处理（settle），不重答同一 id；发送前确定性失败回收预留。
 - intents 所有权按实际对象身份记录：构造期逐 client pending（owned/denied），挂载收编本 client；拒断剔位时同步还原本插件改写的 adapter.intents.value 位；类级 hook/parser 所有权用保存的安装引用做对象身份比较（functools.wraps 复制标签不可信），卸载保留第三方 wrapper 但自身停用透传，新插件实例可穿过保留的第三方链重新安装；无 original 的类补齐 parser 卸载后不再主动分发。
 - 差异收敛：请求侧与巡检变更在同一 `_changes` 日志折叠，每实例一条 first_old→last_new；changed 与 unchanged 互斥；中间代次不挂载；请求侧变化不安装补丁。
-- 后台清理有界：桶/配额/窗口各队列 popitem 轮转、检查名额与删除数分离、跨调用轮转指针防饥饿；在途操作/限流等待者以引用计数保护 RobotState 与 bucket；当日额度不因闲置删除；`idle()` 为 O(1) 结构空判定。
+- 后台按预算清理桶与配额；被动窗口按保留期限顺序清理，不扫描未到期的队尾。在途操作和限流等待者分别保护 RobotState 与 bucket，当日额度不因闲置删除。
 - 引用查询按事件来源核验：原生事件用 platform_id+event.bot 对本体当前实例校验，过期来源不返回新机器人命名空间的引用；扩展事件按不可变 source 命名空间。原生消息缓存未命中时从本体保留的 raw_data（PatchedMessage.raw_data / AstrBotMessage.raw_message）提取 msg_idx 入库，不接管原生 parser。
 - 引用持久化 JSONL 压缩：触发时只写未过期、容量内的每 key 最新记录；压缩后下一次触发阈值按压缩后实际体积翻倍（与保底阈值取 max），长期追加的全量扫描次数有界；旧无身份文件不认领不删除。
 - 写操作经 `retry_time=2` 限制 botpy 内部 ConnectionReset 递归重试（不修改共享 http.request）；已进入 SDK 的请求无法在本体卸载瞬间撤回，此为准确边界。

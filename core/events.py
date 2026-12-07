@@ -24,11 +24,12 @@ import contextvars
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Callable
 
 from .ack import AckReservation
-from .errors import QQOfficeDuplicateAck
-from .routing import EventSource, RouteCore
+from .errors import QQOfficeDuplicateAck, QQOfficeRoutingError
+from .routing import EventSource, PassiveWindows, ReplyWindow, RouteCore
 
 _RAW_EVENT: "object | None" = None  # 延迟创建的 ContextVar，见 _raw_event()
 _DROP_WARN_INTERVAL = 60.0   # 过载告警同类最短间隔（秒）
@@ -118,10 +119,10 @@ EVENT_ID_SCOPES = {
     "c2c": {"INTERACTION_CREATE", "C2C_MSG_RECEIVE", "FRIEND_ADD"},
 }
 
-# 主通道消息事件：适配器自有 on_xxx，绝不覆盖（普通消息管线归本体）
-_NATIVE_MESSAGE_EVENTS = {
-    "at_message_create", "message_create", "direct_message_create",
-    "group_at_message_create", "c2c_message_create", "group_message_create",
+MESSAGE_SCENES = {
+    "GROUP_AT_MESSAGE_CREATE": "group",
+    "GROUP_MESSAGE_CREATE": "group",
+    "C2C_MESSAGE_CREATE": "c2c",
 }
 
 
@@ -137,6 +138,29 @@ def _field(obj: Any, name: str, default=None):
     if isinstance(d, dict):
         return d.get(name, default)
     return default
+
+
+def observe_message(windows: PassiveWindows, scene: str, message, *, target=None,
+                    msg_id=None, sender=None, received_at=None) -> ReplyWindow | None:
+    """从 QQ 消息正文读取作者和发送时间，不把按钮互动当成来源消息。"""
+    raw = getattr(message, "raw_data", message)
+    author = _field(raw, "author")
+    if author is None and _field(raw, "data") is not None:
+        return None
+    sender = _field(author, "user_openid") or _field(author, "member_openid") or sender
+    target = (_field(raw, "group_openid") if scene == "group" else sender) or target
+    msg_id = _field(raw, "id") or msg_id
+    if not (target and msg_id):
+        return None
+    sent_at = _field(raw, "timestamp", _field(message, "timestamp", received_at))
+    if isinstance(sent_at, str):
+        try:
+            sent_at = datetime.fromisoformat(sent_at).timestamp()
+        except ValueError:
+            sent_at = None
+    if not isinstance(sent_at, (int, float)):
+        sent_at = received_at if isinstance(received_at, (int, float)) else None
+    return windows.observe(scene, str(target), str(msg_id), sender, sent_at)
 
 
 @dataclass
@@ -1021,6 +1045,27 @@ class AdapterPatcher:
             if not isinstance(parsers, dict):
                 continue
             known = patch.parser_patches.setdefault(id(state), {})
+            for name, scene in MESSAGE_SCENES.items():
+                key = name.lower()
+                original = parsers.get(key)
+                if original is None or (key in known and original is known[key][1]):
+                    continue
+
+                def _observe(payload, _scene=scene, _original=original):
+                    route = patch.route
+                    if not self._stopping and isinstance(payload.get("d"), dict):
+                        try:
+                            current = self.routes.ensure_current_route(route.platform_id)
+                        except QQOfficeRoutingError:
+                            current = None
+                        if current is route:
+                            windows = self.routes.state_for(route.robot_key).windows
+                            observe_message(windows, _scene, payload["d"])
+                    return _original(payload)
+
+                parsers[key] = _observe
+                known[key] = (original, _observe)
+
             for spec in EVENT_SPECS.values():
                 key = spec.name.lower()
                 existing = known.get(key)

@@ -19,7 +19,7 @@ import asyncio
 import base64
 import re as _re
 import time
-from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 from . import errors as qo_errors
@@ -31,6 +31,7 @@ from .routing import (
     BoundSource,
     OperationContext,
     PassiveWindows,
+    ReplyWindow,
     RobotState,
     RouteCore,
     generate_msg_seq,
@@ -114,17 +115,16 @@ class _SafeDict(dict):
         return "{" + key + "}"
 
 
-@dataclass
-class _Reservation:
-    """一次成功的被动窗口预留；只由其归属的操作按语义释放。"""
+_QQ_REPLY_PATH = _re.compile(r"/v2/(groups|users)/([^/]+)/(messages|files|stream_messages)")
 
-    windows: PassiveWindows
-    scene: str
-    target: str
-    msg_id: str
 
-    def release_if_unused(self) -> None:
-        self.windows.release(self.scene, self.target, self.msg_id)
+def _reply_id(payload: dict, fallback: str | None) -> str | None:
+    msg_id = payload.get("msg_id", fallback)
+    if fallback and not msg_id:
+        raise QQOfficeNotSupported("不能用空 msg_id 覆盖被动回复来源")
+    if msg_id is not None and not isinstance(msg_id, str):
+        raise QQOfficeNotSupported("msg_id 必须为字符串")
+    return msg_id
 
 
 async def execute_call(svc, bound: BoundSource, method: str, path: str,
@@ -167,64 +167,66 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
     if missing:
         raise QQOfficeNotSupported(f"路径缺少参数 {missing}: {path}")
 
-    scene = kwargs.get("scene")
-    target = kwargs.get("target_openid")
-    endpoint_key = kwargs.get("endpoint_key") or resolve_endpoint_key(method, full_path, scene)
     payload = dict(kwargs.get("json") or {})
-    refstore = svc.refstore
-    prefix = route.robot_key.prefix()
-
-    is_stream = endpoint_key == "c2c.stream"
-    is_send = (endpoint_key.endswith(".send") or is_stream
-               or (endpoint_key.endswith(".files") and bool(payload.get("srv_send_msg"))))
-    continuation = is_stream and bool(payload.get("stream_msg_id"))
-    # 回复字段统一从 payload 取（api 层与 send_rich 都已并入 payload），
-    # 兼容旧式 kwargs 直传：同步进 payload，保持单一事实来源。
     for key in ("msg_id", "event_id", "msg_seq"):
         if kwargs.get(key) is not None and key not in payload:
             if key == "msg_seq" and "msg_id" not in payload and "event_id" not in payload:
                 continue
             payload[key] = kwargs[key]
-
     if payload.get("msg_seq") is not None and type(payload["msg_seq"]) is not int:
         raise QQOfficeNotSupported("msg_seq 必须为整数")
-    # —— 被动窗口预留（无 await；群/C2C 按身份+scene+target+msg_id 隔离）——
-    reservation: _Reservation | None = None
+
+    msg_id = _reply_id(payload, kwargs.get("msg_id"))
+    scene = kwargs.get("scene")
+    target = kwargs.get("target_openid")
+    resource = None
+    destination = _QQ_REPLY_PATH.fullmatch(full_path) if msg_id and method == "POST" else None
+    if destination:
+        scope, path_target, resource = destination.groups()
+        path_scene = "group" if scope == "groups" else "c2c"
+        if scene not in (None, path_scene) or target not in (None, path_target):
+            raise QQOfficeNotSupported("scene 或 target_openid 与实际请求路径不一致")
+        if resource == "stream_messages" and path_scene != "c2c":
+            raise QQOfficeNotSupported("群消息不支持流式接口")
+        scene, target = path_scene, path_target
+
+    inferred_key = resolve_endpoint_key(method, full_path, scene)
+    endpoint_key = kwargs.get("endpoint_key") or inferred_key
+    send_key = inferred_key if destination else endpoint_key
+    is_stream = send_key == "c2c.stream"
+    is_send = (is_stream or send_key.endswith(".send")
+               or (send_key.endswith(".files") and bool(payload.get("srv_send_msg"))))
+    continuation = is_stream and bool(payload.get("stream_msg_id"))
+    refstore = svc.refstore
+    prefix = route.robot_key.prefix()
+    reservation: ReplyWindow | None = None
     degraded_from = None
-    if is_stream and not continuation and payload.get("msg_id") and not payload.get("is_wakeup"):
-        ok, reason = state.windows.reserve("c2c", target, payload["msg_id"])
-        if not ok:
-            raise QQOfficeAPIError(
-                40034128, f"流式被动回复窗口失效（{reason}），请显式发起主动流"
-            )
-        reservation = _Reservation(state.windows, "c2c", target, payload["msg_id"])
-        payload["msg_seq"] = state.windows.next_seq(
-            "c2c", target, payload["msg_id"], payload.get("msg_seq")
+    if msg_id:
+        source = state.windows.source_for(
+            scene if resource else None, target, msg_id, bound.reply_window,
+            group_private=(scene == "c2c" and resource == "messages"),
         )
-    elif continuation and payload.get("msg_id") and payload.get("msg_seq") is None:
-        # 续片不传序号时平台按 1 处理，会与首片分配的序号不一致。
-        seq = state.windows.stream_seq(
-            "c2c", target, payload["msg_id"], payload["stream_msg_id"]
-        )
-        if seq is not None:
-            payload["msg_seq"] = seq
-    elif is_send and not continuation:
-        msg_id = payload.get("msg_id")
-        if msg_id and scene in PassiveWindows.LIMITS:
-            ok, reason = state.windows.reserve(scene, target, msg_id)
-            if not ok:
-                if not svc.config.get("auto_degrade_proactive", True):
-                    raise QQOfficeAPIError(
-                        40034005, f"被动回复窗口失效（{reason}），且未开启自动降级"
-                    )
-                degraded_from = msg_id
-                payload.pop("msg_id", None)
-                payload.pop("msg_seq", None)
+        if continuation:
+            if payload.get("msg_seq") is None:
+                stream_id = payload["stream_msg_id"]
+                seq = (source.streams.get(stream_id) if source else
+                       state.windows.stream_seq(target, msg_id, stream_id))
+                if seq is not None:
+                    payload["msg_seq"] = seq
+        elif is_send and scene in PassiveWindows.LIMITS:
+            reservation, reason = state.windows.reserve(scene, target, msg_id, source)
+            if reservation:
+                payload["msg_seq"] = reservation.next_seq(payload.get("msg_seq"))
+            elif is_stream:
+                raise QQOfficeAPIError(40034128, f"流式被动回复窗口失效（{reason}），请显式发起主动流")
+            elif scene == "c2c" and (source is None or source.scene != "c2c"):
+                raise QQOfficeAPIError(40034005, f"被动回复窗口失效（{reason}），不改发主动私信")
+            elif not svc.config.get("auto_degrade_proactive", True):
+                raise QQOfficeAPIError(40034005, f"被动回复窗口失效（{reason}），且未开启自动降级")
             else:
-                reservation = _Reservation(state.windows, scene, target, msg_id)
-                payload["msg_seq"] = state.windows.next_seq(
-                    scene, target, msg_id, payload.get("msg_seq")
-                )
+                degraded_from = msg_id
+                payload.pop("msg_id")
+                payload.pop("msg_seq", None)
 
     ack = None
     if method == "PUT" and _re.fullmatch(r"/interactions/[^/]+", full_path):
@@ -250,7 +252,7 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
                 and isinstance(payload.get("content"), str)):
             payload["content"] = _DOT_RE.sub(r"\1_\2", payload["content"])
         if degraded_from is not None:
-            state._log_degrade(svc, scene, target, degraded_from)
+            svc._log("warning", f"{prefix} {scene} {target} 被动窗口失效（{degraded_from}），已降级主动消息")
 
         # —— 发送循环。阶段语义：
         #   pre_dispatch：进入 http.request 前（确定未发送）→ 可退预留
@@ -269,6 +271,8 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
                     if current is not http:
                         http = current
                         continue
+                if reservation and reservation.expired():
+                    raise QQOfficeAPIError(40034005, "被动回复在等待发送期间过期")
                 rejected_snapshot = token_snapshot(rejected_token)
                 _reached_sdk = True   # 即将进入 SDK（http.request）
                 _last_definitive = False   # 新尝试开始：上一次的明确拒绝不再代表本次
@@ -296,8 +300,6 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
                         await asyncio.sleep(min(30.0, 1.0 * rate_attempts))
                         http = routes.check_context(ctx)
                         continue
-                _fail(reservation)
-                reservation = None
                 if phase is not None:
                     phase.definitive_rejected = True
                 raise
@@ -310,7 +312,6 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
                     await asyncio.sleep(min(15.0, 2.0 * rate_attempts))
                     http = routes.check_context(ctx)
                     continue
-                reservation = None   # 未知结果：保留消费，外层不再退
                 if phase is not None:
                     phase.unknown = True
                 raise
@@ -319,30 +320,21 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
         # 进入 SDK 前的失败：确定未发送 → 退预留。
         # 进入 SDK 后：仅当最近响应是官方明确拒绝（确定未生效）才退；
         # 其余取消/未知异常结果可能已生效 → 保留消费。
-        if not _reached_sdk or _last_definitive:
-            _fail(reservation)
+        if reservation and (not _reached_sdk or _last_definitive):
+            reservation.release()
         if ack is not None:
             ack.finish()
         raise
 
     if ack is not None:
         ack.finish(success=True)
-    if (is_stream and not continuation and isinstance(result, dict) and result.get("id")
-            and payload.get("msg_id") and payload.get("msg_seq") is not None):
-        state.windows.bind_stream(
-            "c2c", target, payload["msg_id"], result["id"], payload["msg_seq"]
-        )
+    if is_stream and reservation and isinstance(result, dict) and result.get("id"):
+        reservation.streams[result["id"]] = payload["msg_seq"]
 
     # —— 出站引用入库（带身份前缀）；预留默认归宿为已消耗 ——
     if isinstance(result, dict) and is_send and scene and target:
         refstore.record_outbound(f"{prefix}|{scene}", target, result)
     return result if isinstance(result, (dict, list)) else {}
-
-
-def _fail(reservation: _Reservation | None) -> None:
-    """确定未发送时释放预留；reservation 为 None 表示已按消耗处理。"""
-    if reservation is not None:
-        reservation.release_if_unused()
 
 
 async def _dispatch(http, method: str, full_path: str, params: dict | None,
@@ -463,6 +455,13 @@ async def send_rich_bound(svc, bound: BoundSource, *, scene, target_openid,
             payload["image"] = media
     elif media is not None:
         if not (isinstance(media, dict) and media.get("file_info")):
+            reply_id = _reply_id(payload, msg_id)
+            if reply_id:
+                source = state.windows.source_for(
+                    scene, target_openid, reply_id, bound.reply_window, group_private=scene == "c2c",
+                )
+                if source is not None:
+                    bound = replace(bound, reply_window=source)
             resp = await _upload_shared(
                 svc, ctx, route, state, scene, target_openid, media, file_type,
                 srv_send_msg=False,

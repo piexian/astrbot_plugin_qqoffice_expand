@@ -26,6 +26,8 @@
 | 素材图片 | `manage.material_prepare`、`manage.material_complete`、`manage.material_list`、`manage.material_delete`、`manage.material_upload` | [素材管理](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html)：图片 ≤10MB（png/jpeg/gif/webp），单机器人 100 张、90 天滑动过期；`material_upload` 一步返回 Markdown 可用的 `qqbot-media://` 引用 |
 | 分片上传控制 | 两个命名空间都有 `upload_prepare`、`upload_part_finish`、`upload_complete` | [单聊预上传](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_id_upload_prepare.post.html)、[单聊分片确认](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_id_upload_part_finish.post.html)、[群预上传](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_id_upload_prepare.post.html)、[群分片确认](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_id_upload_part_finish.post.html)：准备和确认 10 QPS，合并走 files |
 
+按[消息收发概述](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)，群与 C2C 都从原消息起算 60 分钟，分别为 5 次和 4 次。开发者是群主或管理员的群可按 AppID 配置 50 次。用群 `msg_id` 私回仅限 `POST /v2/users/{原发送者}/messages`，与群内回复共用额度和序号，好友关系由 QQ 校验，失败不改发主动私信。
+
 AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 `stream` 字段。`c2c.stream_send` 补充新的 `/stream_messages` 协议，不替换 AstrBot 的生成器调度，也不据此认定旧协议失效。同一流的续片不重复消耗本插件的普通被动回复次数；`msg_seq` 不传时首片按回复键分配，续片自动沿用首片序号；显式传入时由调用方保持一致。首片被动窗口失效时直接报错，由调用方决定是否显式开启主动流，避免首片与续片使用不同的引用参数。
 
 分片控制接口供需要控制上传流程的插件使用：计算校验值 → `upload_prepare` → 按返回的 `parts` 向预签名 URL 执行 PUT → 每片 `upload_part_finish` → `upload_complete`。大小字段按官方要求发送字符串，`md5_10m` 取前 **10002432 字节**。预签名 PUT、并发和重试由调用方依据 `upload_config` 管理；普通发送仍可使用 AstrBot 的现有完整分片上传流程。`c2c.upload`/`group.upload` 遇到超过 5MB 的本地文件时自动走同一条分片链路（含 `file_name`），调用方无需自行分流。

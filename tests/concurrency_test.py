@@ -120,13 +120,31 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             pm._inst_map["B"] = {"inst": second}
             svc.refresh()
             views = [svc.instance("A"), svc.instance("B")]
+            state = inst.client._connection.state
+            state.parsers["group_at_message_create"]({"d": {
+                "id": "M", "group_openid": "G", "author": {"member_openid": "U"},
+            }})
+            entered, resume = asyncio.Event(), asyncio.Event()
+
+            async def hold(*args):
+                total = len(inst.client.http.calls) + len(second.client.http.calls)
+                if total == 5:
+                    entered.set()
+                if total <= 5:
+                    await resume.wait()
+
+            inst.client.http.on_request = second.client.http.on_request = hold
             with patch.object(R, "generate_msg_seq", return_value=50_000):
-                await asyncio.gather(
-                    *(
-                        views[i % 2].group.send("G", str(i), msg_id="M")
-                        for i in range(5)
-                    )
-                )
+                pending = asyncio.gather(*(views[0].group.send("G", str(i), msg_id="M") if i % 2
+                                           else views[1].c2c.send("U", str(i), msg_id="M")
+                                           for i in range(5)))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    with self.assertRaisesRegex(C.QQOfficeAPIError, "5 次"):
+                        await views[0].c2c.send("U", "第六次", msg_id="M")
+                finally:
+                    resume.set()
+                    await pending
             seqs = [
                 c[2]["json"]["msg_seq"]
                 for ad in (inst, second)
@@ -139,13 +157,22 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             def reject(*args):
                 raise C.QQOfficeAPIError(400, "rejected")
 
+            parsers = inst.client._connection.state.parsers
+            parsers["group_at_message_create"]({"d": {
+                "id": "M", "group_openid": "G", "author": {"member_openid": "U"},
+            }})
+            view = svc.instance("A")
+            for seq in range(5, 9):
+                await view.group.send("G", "群内回复", msg_id="M", msg_seq=seq)
             inst.client.http.on_request = reject
             with self.assertRaises(C.QQOfficeAPIError):
-                await svc.instance("A").group.send("G", "first", msg_id="M", msg_seq=9)
+                await view.c2c.send("U", "私回被 QQ 拒绝", msg_id="M")
             inst.client.http.on_request = None
-            await svc.instance("A").group.send("G", "second", msg_id="M")
+            await view.group.send("G", "使用退回的名额", msg_id="M")
+            with self.assertRaisesRegex(C.QQOfficeAPIError, "5 次"):
+                await view.c2c.send("U", "不能降级", msg_id="M")
             self.assertEqual(
-                [c[2]["json"]["msg_seq"] for c in inst.client.http.calls], [9, 10]
+                [c[2]["json"]["msg_seq"] for c in inst.client.http.calls], list(range(5, 11))
             )
 
     async def test_initialize_failure_releases_installed_token_guard(self):
@@ -273,7 +300,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(inst.client.http.calls, [])
                 self.assertEqual(transport.active, 0)
                 state = svc.states.get(svc.routes.route_of("A").robot_key)
-                self.assertEqual(state.windows._records[("group", "G", "M")][1], 0)
+                self.assertEqual(state.windows._records[("group", "G", "M")].count, 0)
 
     async def test_ack_limit_keeps_ownership_and_counts_overflow(self):
         async with fixture.service(interaction_ack_concurrency=1) as (svc, _, inst):

@@ -93,6 +93,10 @@ class RecordingSvc:
         self.config = {"retry_max": 0}
         self.states = RobotStates()
         self.routes = RouteCore(self.manager, self.states)
+        self.logs = []
+
+    def _log(self, level, message):
+        self.logs.append((level, message))
 
     def add(self, pid, appid, mode="ws"):
         ad = FakeAdapter(pid, appid, mode)
@@ -180,7 +184,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                                   input_state=10 if index == 6 else 1)
         state = svc.routes.state_for(svc.routes.route_of("u").robot_key)
         key = ("c2c", "U", "REQUEST")
-        self.assertEqual(state.windows._records[key][1], 1)   # 预留 1 次，续片不扣
+        self.assertEqual(state.windows._records[key].count, 1)   # 预留 1 次，续片不扣
         self.assertTrue(all(req[1] == "/v2/users/U/stream_messages" for req in http.requests))
         seqs = {req[2]["json"]["msg_seq"] for req in http.requests}
         self.assertEqual(len(seqs), 1)   # 首片分配序号，续片未传时沿用
@@ -211,11 +215,14 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             await group.send("G1", "hi", msg_id="M1")
         # 第 6 次：窗口超限 → 自动降级主动消息（消耗配额，不带 msg_id）
-        await group.send("G1", "hi again")
+        await group.send("G1", "hi again", msg_id="M1")
         req = http.requests[-1][2]["json"]
         self.assertNotIn("msg_id", req)
+        self.assertNotIn("msg_seq", req)
+        self.assertEqual([r[2]["json"]["msg_id"] for r in http.requests[:-1]], ["M1"] * 5)
         state_a = svc.routes.state_for(svc.routes.route_of("a").robot_key)
         self.assertEqual(len(state_a.rate.proactive._robot), 1)   # 降级后消耗主动配额
+        self.assertEqual(len(svc.logs), 1)
         # 不同身份不共享窗口
         await GroupAPI(view_for(svc, "b")).send("G1", "hi", msg_id="M1")
         self.assertEqual(svc.http_of("b").requests[-1][2]["json"]["msg_id"], "M1")

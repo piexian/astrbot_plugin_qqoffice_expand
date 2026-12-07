@@ -10,7 +10,6 @@ N=1/2/10/50/100、任意插入顺序、非 QQ 平台混入、WS/Webhook 混用�
 import asyncio
 import random
 import sys
-import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -480,48 +479,30 @@ def test_coordinator_fold_cases():
 def test_passive_windows():
     w = PassiveWindows()
     for _ in range(5):
-        assert w.reserve("group", "G1", "M")
-    ok1, why = w.reserve("group", "G1", "M")
-    assert not ok1 and "上限" in why
-    w.release("group", "G1", "M")
-    assert w.reserve("group", "G1", "M")[0]
-    t("预留-释放-确认语义", True)
-    # 同 msg_id 不同 scene / target 不串计数
-    assert w.check("c2c", "G1", "M")[0]          # scene 不同
-    assert w.check("group", "G2", "M")[0]        # target 不同
-    w.reserve("group", "G2", "M")
-    assert w._records[PassiveWindows._key("group", "G2", "M")][1] == 1
-    assert w._records[PassiveWindows._key("group", "G1", "M")][1] == 5
-    t("同 msg_id 跨 scene/target 计数隔离", True)
-    # 过期窗口不重置：官方会拒绝过期 msg_id
-    rec = w._records[PassiveWindows._key("group", "G1", "M")]
-    rec[0] -= 400
-    ok2, why2 = w.reserve("group", "G1", "M")
-    assert not ok2 and "过期" in why2
-    assert rec[1] == 5  # 未被重置
-    t("过期窗口拒绝且不重置", True)
-    # check 保持只读
+        record, _ = w.reserve("group", "G1", "M")
+        assert record
+    assert "上限" in w.reserve("group", "G1", "M")[1]
+    record.release()
+    assert w.reserve("group", "G1", "M")[0] is record
+    t("预留与释放沿用同一来源", record.count == 5)
+    assert w.check("c2c", "G1", "M")[0]
+    other, _ = w.reserve("group", "G2", "M")
+    t("未观察来源的键按场景与目标隔离", other.count == 1 and record.count == 5)
     assert w.check("c2c", "U", "X")[0]
-    assert w._records.get(PassiveWindows._key("c2c", "U", "X")) is None
-    t("check 不占用额度", True)
+    t("check 不占用额度", w.stats()["tracked_msg_ids"] == 2)
 
-    # —— 清理队列按 scene 隔离：长窗口不阻塞短窗口（问题 2 回归）——
-    w2 = PassiveWindows()
-    base = time.monotonic()
-    w2.reserve("c2c", "U", "long")      # 入队 base+3600
-    w2.reserve("group", "G", "short")   # 入队 base+301
-    for rec2 in w2._records.values():
-        rec2[0] = base - 10               # 两个键的记录都已超窗
-    removed = w2.prune_expired(base + 500, limit=10)   # 301 已到，3600 未到
-    assert removed == 1
-    assert w2._records.get(PassiveWindows._key("group", "G", "short")) is None
-    assert w2._records.get(PassiveWindows._key("c2c", "U", "long")) is not None
-    t("短窗口先于长窗口清理（不互相阻塞）", True)
-    for rec2 in w2._records.values():
-        rec2[0] = base - 10
-    assert w2.prune_expired(base + 5000, limit=1) == 1
-    assert w2.prune_expired(base + 5000, limit=1) == 0  # 队列已空，零开销
-    t("全部到期后清完且空队列零开销", True)
+    clock = FakeClock()
+    with patch("core.routing.time", clock):
+        windows = PassiveWindows()
+        origin, _ = windows.reserve("group", "G", "M")
+        windows.reserve("c2c", "U", "M")
+        clock.now += 3600
+        assert windows.check("group", "G", "M")[0] and not windows.prune_expired()
+        clock.now += 1
+        assert "过期" in windows.reserve("group", "G", "M")[1] and origin.count == 1
+        assert windows.prune_expired(limit=1) == 1 and windows.stats()["tracked_msg_ids"] == 1
+        assert windows.prune_expired(limit=1) == 1 and windows.prune_expired() == 0
+    t("窗口超过 60 分钟后失效，按统一预算清理", True)
 
 
 def test_ack_tracker():
