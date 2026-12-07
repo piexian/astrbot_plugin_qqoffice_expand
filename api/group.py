@@ -1,13 +1,20 @@
 """群聊场景的官方接口封装：一个方法对应一个官方端点。
 
-所有方法保留 extra: dict 原样并入请求体，官方加新字段时调用方直接透传、本插件零改动。
+extra 用于补充官方字段；批量移除只接受成员名单。
 openid 均为群 OpenID；message_id 为群消息 ID。
 """
 
 from __future__ import annotations
 
 from typing import Any
+
 from .media import MediaAPI
+
+# 独立脚本从顶层 api 包导入，AstrBot 从插件包导入。
+if __package__ == "api":
+    from core.errors import QQOfficeNotSupported
+else:
+    from ..core.errors import QQOfficeNotSupported
 
 __all__ = ["GroupAPI"]
 
@@ -114,13 +121,24 @@ class GroupAPI(MediaAPI):
     async def remove_members(self, openid: str, member_openids: list[str], *,
                              add_to_member_blacklist: bool = False,
                              extra: dict | None = None) -> dict:
-        """批量移除（内邀，30 QPM，≤20 人）。移除成功仍可能有拉黑失败名单。"""
-        body = {"member_openids": member_openids,
-                "add_to_member_blacklist": add_to_member_blacklist}
-        body.update(extra or {})
+        """一次移除 1 至 20 个群成员，不同时拉黑。"""
+        fields = dict(extra or {})
+        extra_blacklist = fields.pop("add_to_member_blacklist", False)
+        if add_to_member_blacklist is not False or extra_blacklist is not False:
+            raise QQOfficeNotSupported("批量移除不支持同时拉黑；移除后可显式调用 group.set_blacklist")
+        members = fields.pop("member_openids", member_openids)
+        if fields:
+            raise QQOfficeNotSupported("批量移除的请求体仅支持 member_openids")
+        if (
+            not isinstance(members, list)
+            or not 1 <= len(members) <= 20
+            or any(not isinstance(member, str) or not member.strip() for member in members)
+        ):
+            raise QQOfficeNotSupported("member_openids 必须是包含 1 至 20 个非空字符串的列表")
+
         return await self._client.call(
             "POST", "/v2/groups/{group_openid}/batch_remove_members",
-            path_params={"group_openid": openid}, json=body,
+            path_params={"group_openid": openid}, json={"member_openids": members.copy()},
             scene="group", target_openid=openid,
         )
 

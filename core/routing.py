@@ -24,6 +24,7 @@ from .auth import ADAPTER_NAMES
 from .errors import (
     InstanceIdentityChanged,
     InstanceUnavailable,
+    QQOfficeNotSupported,
     StaleSourceEvent,
     TransportNotReady,
 )
@@ -111,6 +112,7 @@ class BoundSource:
     robot_key: RobotKey
     source_client: Any = None
     source_generation: int | None = None
+    reply_window: ReplyWindow | None = None
 
     @classmethod
     def for_instance(cls, platform_id: str, robot_key: RobotKey) -> "BoundSource":
@@ -143,148 +145,132 @@ def generate_msg_seq() -> int:
     return (int(time.time() * 1000) % 100_000_000) ^ random.getrandbits(16)
 
 
-class PassiveWindows:
-    """robot_key 级被动回复窗口（群 5min/5 次、C2C 60min/4 次）。
+@dataclass(eq=False, slots=True)
+class ReplyWindow:
+    """同一条来源消息的预留、序号及流首片记录。"""
 
-    预留/确认语义，全程无 await：先 reserve 占用一次额度再发起发送；
-    发送前的确定性失败 release 释放；发送结果未知按已消耗处理（不释放），
-    避免并发通过 check 后都发出。窗口过期的 msg_id 不重置计数（官方拒绝
-    过期 msg_id，重置会让请求白打一次 40034005）。
+    scene: str
+    target: str
+    msg_id: str
+    limit: int
+    expires_at: float
+    forget_at: float
+    author: str | None = None
+    count: int = 0
+    seq: int | None = None
+    streams: dict[str, int] = field(default_factory=dict)
 
-    计数按 scene+target+msg_id 隔离；每 scene 一条按到期时间排序的清理队列
-    （窗口长度不同不互相阻塞），队列项带版本号，记录状态变化后旧项作废。
-    """
+    def expired(self) -> bool:
+        return time.monotonic() > self.expires_at
 
-    LIMITS = {"group": (300.0, 5), "c2c": (3600.0, 4)}
+    def unavailable(self) -> str:
+        if self.expired():
+            return "窗口已过期"
+        if self.count >= self.limit:
+            return f"已达被动回复上限（{self.limit} 次）"
+        return ""
 
-    def __init__(self):
-        # (scene, target, msg_id) -> [first_ts, count, last_ts, version, seq, streams]；
-        # streams 为 {stream_msg_id: 首片序号}，按需创建。
-        self._records: OrderedDict[tuple, list] = OrderedDict()
-        self._queues: dict[str, list[tuple[float, int, tuple]]] = {}  # scene -> 堆
-        self._rotate = 0   # 跨调用 scene 轮转指针（预算公平）
-        self._version = 0
-
-    @staticmethod
-    def _key(scene: str, target: str | None, msg_id: str) -> tuple:
-        return (scene, str(target or ""), str(msg_id))
-
-    def check(self, scene: str, target: str | None, msg_id: str) -> tuple[bool, str]:
-        """只读检查：是否仍可被动回复及原因。"""
-        window, max_count = self.LIMITS.get(scene, (0.0, 0))
-        if not window:
-            return True, ""
-        rec = self._records.get(self._key(scene, target, msg_id))
-        if rec is None:
-            return True, ""
-        first_ts, count, last_ts = rec[:3]
-        now = time.monotonic()
-        if now - first_ts > window:
-            return False, "窗口已过期"
-        if count >= max_count:
-            return False, f"已达被动回复上限（{max_count} 次）"
-        return True, ""
-
-    def reserve(self, scene: str, target: str | None, msg_id: str) -> tuple[bool, str]:
-        """预留一次被动回复额度；失败时不占用，返回 (False, 原因)。"""
-        window, max_count = self.LIMITS.get(scene, (0.0, 0))
-        if not window or not msg_id:
-            return True, ""
-        key = self._key(scene, target, msg_id)
-        now = time.monotonic()
-        rec = self._records.get(key)
-        if rec is not None and now - rec[0] > window:
-            return False, "窗口已过期"
-        if rec is not None and rec[1] >= max_count:
-            return False, f"已达被动回复上限（{max_count} 次）"
-        if rec is None:
-            self._version += 1
-            self._records[key] = [now, 1, now, self._version, 0, None]
-            heapq.heappush(self._queues.setdefault(scene, []), (now + window, self._version, key))
-        else:
-            rec[1] += 1
-            rec[2] = now
-            self._records.move_to_end(key)
-        return True, ""
-
-    def next_seq(
-        self, scene: str, target: str | None, msg_id: str, explicit: int | None = None
-    ) -> int:
-        """同一回复键单调分配序号；首个取随机基数，退额度不退序号。"""
-        rec = self._records[self._key(scene, target, msg_id)]
-        previous = rec[4]
-        if explicit is not None:
-            value = explicit
-        else:
-            value = previous + 1 if previous else generate_msg_seq()
-        rec[4] = max(previous, value)
+    def next_seq(self, explicit: int | None) -> int:
+        value = explicit
+        if value is None:
+            value = generate_msg_seq() if self.seq is None else self.seq + 1
+        self.seq = value if self.seq is None else max(self.seq, value)
         return value
 
-    def bind_stream(self, scene: str, target: str | None, msg_id: str,
-                    stream_id: str, seq: int) -> None:
-        """记录流首片序号，续片未显式传 msg_seq 时沿用。"""
-        rec = self._records.get(self._key(scene, target, msg_id))
-        if rec is not None:
-            if rec[5] is None:
-                rec[5] = {}
-            rec[5][str(stream_id)] = seq
+    def release(self) -> None:
+        self.count -= 1
 
-    def stream_seq(self, scene: str, target: str | None, msg_id: str,
-                   stream_id: str) -> int | None:
-        rec = self._records.get(self._key(scene, target, msg_id))
-        if rec is None or not rec[5]:
+
+class PassiveWindows:
+    """按机器人、来源场景、来源会话和消息 ID 共享被动回复。"""
+
+    LIMITS = {"group": (3600.0, 5), "c2c": (3600.0, 4)}
+
+    def __init__(self, developer_admin_groups: frozenset[str] = frozenset()):
+        self._admin_groups = developer_admin_groups
+        self._records: OrderedDict[tuple[str, str, str], ReplyWindow] = OrderedDict()
+        self._observed: dict[str, dict[tuple[str, str], ReplyWindow]] = {}
+
+    def _window(self, scene: str, target: str, msg_id: str) -> ReplyWindow:
+        key = (scene, target, msg_id)
+        record = self._records.get(key)
+        if record is None:
+            now = time.monotonic()
+            self.prune_expired(now, limit=4)
+            seconds, limit = self.LIMITS[scene]
+            if scene == "group" and target in self._admin_groups:
+                limit = 50
+            deadline = now + seconds
+            record = ReplyWindow(scene, target, msg_id, limit, deadline, deadline)
+            self._records[key] = record
+        return record
+
+    def observe(self, scene: str, target: str, msg_id: str, author: str | None,
+                sent_at: float | None) -> ReplyWindow:
+        """重复观察保留原到期时间和用量，来源信息自最近观察起保留一小时。"""
+        record = self._window(scene, target, msg_id)
+        record.forget_at = time.monotonic() + self.LIMITS[scene][0]
+        self._records.move_to_end((scene, target, msg_id))
+        if sent_at is not None:
+            age = max(0.0, time.time() - sent_at)
+            record.expires_at = min(record.expires_at, record.forget_at - age)
+        if record.author is None:
+            record.author = author
+        self._observed.setdefault(msg_id, {})[scene, target] = record
+        return record
+
+    def source_for(self, scene: str | None, target: str | None, msg_id: str,
+                   bound: ReplyWindow | None, *, group_private: bool) -> ReplyWindow | None:
+        if bound is not None and bound.msg_id == msg_id:
+            candidates = (bound,)
+        else:
+            candidates = self._observed.get(msg_id, {}).values()
+        if not candidates:
             return None
-        return rec[5].get(str(stream_id))
+        matches = [
+            record for record in candidates
+            if (scene, target) == (record.scene, record.target)
+            or (group_private and record.scene == "group" and target is not None and record.author == target)
+        ]
+        if not matches:
+            raise QQOfficeNotSupported("msg_id 与目标或接口不符；群消息仅能在原群回复或用单聊 messages 私回原发送者")
+        if len(matches) > 1:
+            raise QQOfficeNotSupported("msg_id 对应多个来源，请用 for_event 绑定原消息")
+        return matches[0]
 
-    def release(self, scene: str, target: str | None, msg_id: str) -> None:
-        """发送前确定性失败：释放一次预留（不回收已过期的清理键）。"""
-        rec = self._records.get(self._key(scene, target, msg_id))
-        if rec is not None and rec[1] > 0:
-            rec[1] -= 1
-            rec[2] = time.monotonic()
+    def check(self, scene: str, target: str, msg_id: str) -> tuple[bool, str]:
+        record = self._records.get((scene, target, msg_id))
+        reason = record.unavailable() if record else ""
+        return not reason, reason
 
-    # confirm 为预留的默认归宿（结果未知按已消耗），提供显式接口便于语义对齐。
-    def confirm(self, scene: str, target: str | None, msg_id: str) -> None:
-        return None
+    def reserve(self, scene: str, target: str, msg_id: str,
+                source: ReplyWindow | None = None) -> tuple[ReplyWindow | None, str]:
+        record = source or self._window(scene, target, msg_id)
+        reason = record.unavailable()
+        if reason:
+            return None, reason
+        record.count += 1
+        return record, ""
+
+    def stream_seq(self, target: str, msg_id: str, stream_id: str) -> int | None:
+        record = self._records.get(("c2c", target, msg_id))
+        return record.streams.get(stream_id) if record else None
 
     def prune_expired(self, now: float | None = None, *, limit: int = 64) -> int:
-        """增量回收：全部 scene 共享一份检查预算 limit，跨调用轮转 scene。
-
-        从轮转指针指向的 scene 堆顶检查：到期则弹出（消费一个名额）并按
-        版本删除记录，未到期则该 scene 移出本轮；预算用尽或全部完成即停。
-        指针跨调用保持，某 scene 不独占预算。堆操作 O(log R)。
-        """
-        removed = 0
+        """按保留期限清理来源索引与计数，发送不续期。"""
         now = time.monotonic() if now is None else now
-        checked = 0
-        scenes = [s for s, q in self._queues.items() if q]
-        if not scenes:
-            return 0
-        idx = self._rotate % len(scenes)
-        self._rotate = (self._rotate + limit) % max(1, len(self._queues) or 1)
-        while checked < limit and scenes:
-            scene = scenes[idx % len(scenes)]
-            queue = self._queues[scene]
-            expire_at, version, key = queue[0]
-            if expire_at >= now:
-                scenes.pop(idx % len(scenes))   # 本 scene 已清完，本轮不再看
-                idx = idx % max(1, len(scenes)) if scenes else 0
-                continue
-            heapq.heappop(queue)
-            checked += 1
-            rec = self._records.get(key)
-            if rec is not None and rec[3] == version:
-                del self._records[key]
-                removed += 1
-            if not queue:
-                scenes.pop(idx % len(scenes))
-                self._queues.pop(scene, None)
-                idx = idx % max(1, len(scenes)) if scenes else 0
-            else:
-                idx += 1   # 同 scene 连续到期也轮转让其他 scene 有机会
-        for scene in list(self._queues):
-            if not self._queues[scene]:
-                del self._queues[scene]
+        removed = 0
+        while self._records and removed < limit:
+            key, record = next(iter(self._records.items()))
+            if record.forget_at >= now:
+                break
+            del self._records[key]
+            sources = self._observed.get(record.msg_id)
+            if sources is not None:
+                sources.pop((record.scene, record.target), None)
+                if not sources:
+                    del self._observed[record.msg_id]
+            removed += 1
         return removed
 
     def stats(self) -> dict:
@@ -384,10 +370,11 @@ class RobotState:
     注入（同身份只读一份配置；全局值仅作默认）。
     """
 
-    def __init__(self, robot_key: RobotKey, *, rate_limiter: RateLimiter | None = None):
+    def __init__(self, robot_key: RobotKey, *, rate_limiter: RateLimiter | None = None,
+                 developer_admin_groups: frozenset[str] = frozenset()):
         self.key = robot_key
         self.rate = rate_limiter if rate_limiter is not None else RateLimiter()
-        self.windows = PassiveWindows()
+        self.windows = PassiveWindows(developer_admin_groups)
         self.acks = AckTracker()
         self.created_at = time.time()
         self.last_used = time.monotonic()
@@ -411,13 +398,6 @@ class RobotState:
         self.last_used = time.monotonic()
         self.calls_total += 1
 
-    def _log_degrade(self, svc, scene: str, target: str | None, msg_id: str) -> None:
-        from astrbot.api import logger
-
-        logger.warning(
-            f"[qqoffice_expand] {self.key.prefix()} {scene} {target} "
-            f"被动窗口失效（{msg_id}），已降级主动消息"
-        )
 
     def idle(self) -> bool:
         """无任何未过期配额/窗口/ACK 记录时才可回收（LRU 不适用于它们）。"""

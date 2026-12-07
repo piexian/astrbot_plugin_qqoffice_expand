@@ -18,10 +18,9 @@ sys.path.insert(0, str(ROOT))
 from api.c2c import C2CAPI
 from api.group import GroupAPI
 from api.guild import GuildAPI
-from core.builders import btn
 from core.client import (generate_msg_seq, resolve_endpoint_key, execute_call,
                          upload_media_bound, material_upload_bound)
-from core.errors import QQOfficeAPIError, QQOfficeGatewayError
+from core.errors import QQOfficeAPIError, QQOfficeGatewayError, QQOfficeNotSupported, from_http_response
 from core.events import AdapterPatcher, EVENT_SPECS, EventBus, normalize_event, _PLUGIN_INTENT_BITS
 from core.ratelimit import ENDPOINT_LIMITS, RateLimiter, _ProactiveQuota
 from core.refstore import RefStore
@@ -93,6 +92,10 @@ class RecordingSvc:
         self.config = {"retry_max": 0}
         self.states = RobotStates()
         self.routes = RouteCore(self.manager, self.states)
+        self.logs = []
+
+    def _log(self, level, message):
+        self.logs.append((level, message))
 
     def add(self, pid, appid, mode="ws"):
         ad = FakeAdapter(pid, appid, mode)
@@ -116,6 +119,81 @@ class _View:
 def view_for(svc, pid, mode="instance"):
     route = svc.routes.route_of(pid)
     return _View(svc, BoundSource.for_instance(pid, route.robot_key))
+
+
+class RemoveMembersTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        svc = RecordingSvc()
+        svc.add("g", "APP1")
+        self.group = GroupAPI(view_for(svc, "g"))
+        self.http = svc.http_of("g")
+
+    def sent_requests(self):
+        return [(method, path, kw["json"]) for method, path, kw in self.http.requests]
+
+    async def test_sends_only_final_member_list(self):
+        self.http.response = {"remove_members_result": "success"}
+        full = [f"M{i}" for i in range(20)]
+        options = {"add_to_member_blacklist": False, "member_openids": full}
+        for kwargs, expected in (({}, ["M"]), ({"add_to_member_blacklist": False}, ["M"]),
+                                 ({"extra": options}, full)):
+            with self.subTest(kwargs=kwargs):
+                self.http.requests.clear()
+                result = await self.group.remove_members("G", ["M"], **kwargs)
+                self.assertEqual(result, {"remove_members_result": "success"})
+                self.assertEqual(self.sent_requests(), [
+                    ("POST", "/v2/groups/G/batch_remove_members", {"member_openids": expected}),
+                ])
+        self.assertEqual(options, {"add_to_member_blacklist": False, "member_openids": full})
+
+    async def test_invalid_targets_and_legacy_flags_send_nothing(self):
+        for invalid in ([], ["M"] * 21, "M", [""], [" \t"], ["M", 3], None):
+            for members, kwargs in ((invalid, {}), (["M"], {"extra": {"member_openids": invalid}})):
+                with self.subTest(members=members, kwargs=kwargs), self.assertRaisesRegex(
+                    QQOfficeNotSupported, "member_openids"
+                ):
+                    await self.group.remove_members("G", members, **kwargs)
+        for kwargs in ({"add_to_member_blacklist": True}, {"extra": {"add_to_member_blacklist": True}},
+                       {"add_to_member_blacklist": True, "extra": {"add_to_member_blacklist": False}}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(QQOfficeNotSupported, r"group\.set_blacklist"):
+                await self.group.remove_members("G", ["M"], **kwargs)
+        with self.assertRaisesRegex(QQOfficeNotSupported, "仅支持 member_openids"):
+            await self.group.remove_members("G", ["M"], extra={"op": "add"})
+        self.assertEqual(self.http.requests, [])
+
+    async def test_permission_switches_from_response_and_sdk_text(self):
+        from botpy.errors import ForbiddenError
+
+        for code, switch in ((40103012, "群主"), (40103011, "WEB 管理端")):
+            with self.subTest(code=code):
+                self.http.response = {"code": code, "message": "操作权限已关闭"}
+                with self.assertRaises(QQOfficeAPIError) as structured:
+                    await self.group.remove_members("G", ["M"])
+                text = f"permission denied: code={code}"
+                with patch.object(self.http, "request", side_effect=ForbiddenError(text)):
+                    with self.assertRaises(QQOfficeAPIError) as sdk_text:
+                        await self.group.remove_members("G", ["M"])
+                for error in (structured.exception, sdk_text.exception, from_http_response(403, text)):
+                    self.assertEqual(error.code, code)
+                    self.assertIn(switch, error.advice)
+                    self.assertIn("移除群成员", error.advice)
+
+    async def test_explicit_blacklist_and_decline_keep_their_contracts(self):
+        self.http.response = {"fail_openids": ["M2"]}
+        result = await self.group.set_blacklist("G", "add", ["M1", "M2"])
+        self.assertEqual(result, {"fail_openids": ["M2"]})
+        self.http.response = {}
+        approval = {"op": "decline", "join_request_id": "R", "add_to_member_blacklist": True}
+        self.assertEqual(await self.group.join_approve("G", "M3", **approval), {})
+        self.assertEqual(self.sent_requests(), [
+            ("POST", "/v2/groups/G/member_blacklist", {"op": "add", "member_openids": ["M1", "M2"]}),
+            ("POST", "/v2/groups/G/approval_join_request/M3", approval),
+        ])
+        self.http.response = {"code": 11253, "message": "permission denied"}
+        with self.assertRaises(QQOfficeAPIError) as denied:
+            await self.group.set_blacklist("G", "add", ["M2"])
+        self.assertEqual(denied.exception.code, 11253)
+        self.assertIn("白名单", denied.exception.advice)
 
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):
@@ -180,7 +258,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
                                   input_state=10 if index == 6 else 1)
         state = svc.routes.state_for(svc.routes.route_of("u").robot_key)
         key = ("c2c", "U", "REQUEST")
-        self.assertEqual(state.windows._records[key][1], 1)   # 预留 1 次，续片不扣
+        self.assertEqual(state.windows._records[key].count, 1)   # 预留 1 次，续片不扣
         self.assertTrue(all(req[1] == "/v2/users/U/stream_messages" for req in http.requests))
         seqs = {req[2]["json"]["msg_seq"] for req in http.requests}
         self.assertEqual(len(seqs), 1)   # 首片分配序号，续片未传时沿用
@@ -211,11 +289,14 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             await group.send("G1", "hi", msg_id="M1")
         # 第 6 次：窗口超限 → 自动降级主动消息（消耗配额，不带 msg_id）
-        await group.send("G1", "hi again")
+        await group.send("G1", "hi again", msg_id="M1")
         req = http.requests[-1][2]["json"]
         self.assertNotIn("msg_id", req)
+        self.assertNotIn("msg_seq", req)
+        self.assertEqual([r[2]["json"]["msg_id"] for r in http.requests[:-1]], ["M1"] * 5)
         state_a = svc.routes.state_for(svc.routes.route_of("a").robot_key)
         self.assertEqual(len(state_a.rate.proactive._robot), 1)   # 降级后消耗主动配额
+        self.assertEqual(len(svc.logs), 1)
         # 不同身份不共享窗口
         await GroupAPI(view_for(svc, "b")).send("G1", "hi", msg_id="M1")
         self.assertEqual(svc.http_of("b").requests[-1][2]["json"]["msg_id"], "M1")
@@ -282,20 +363,16 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, 40034101)
         self.assertEqual(len(http.requests), 0)
 
-    async def test_interaction_types_and_button_modal(self):
+    async def test_interaction_bus_excludes_native_buttons(self):
         bus = EventBus()
-        acked = []
-        async def ack(view, iid):
-            acked.append(iid)
-        bus.set_ack_caller(ack)
-        for kind in (11, 12, 13, 14, 15, 16, 18, 19, 20):
-            event = normalize_event("interaction_create", {"d": {"id": str(kind), "type": kind}})
-            event.source = None   # 无来源时不自动应答（也不会崩）
-            await bus.emit(event)
+        received = []
+        bus.on_any(lambda event: received.append(event.raw["type"]))
+        kinds = (12, 13, 14, 15, 16, 18, 19, 20)
+        for kind in (11, *kinds):
+            await bus.emit(normalize_event("interaction_create", {"d": {"id": str(kind), "type": kind}}))
         await asyncio.gather(*bus._tasks)
-        self.assertEqual(acked, [])   # 无来源不 ACK
-        self.assertEqual(btn("删除", "delete", type=1, modal={"content": "确认删除？"})["action"]["modal"],
-                         {"content": "确认删除？"})
+        self.assertEqual(received, list(kinds))
+        self.assertEqual(bus.auto_ack_total, 0)
 
     async def test_normalized_ids_and_default_intents(self):
         for name in ("group_member_add", "group_member_remove", "group_join_request"):

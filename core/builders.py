@@ -10,7 +10,7 @@ from typing import Any
 
 from .media import image_size
 
-__all__ = ["md", "btn", "Keyboard", "reference", "md_image"]
+__all__ = ["md", "reference", "md_image"]
 
 
 def md(content: str | None = None, *, template_id: str | None = None,
@@ -42,63 +42,6 @@ def _normalize_params(params: dict[str, Any] | list) -> list[dict]:
         values = value if isinstance(value, list) else [value]
         out.append({"key": key, "values": [str(v) for v in values]})
     return out
-
-
-def btn(label: str, data: str, *, type: int = 2, permission_type: int = 2,
-        specify_user_ids: list[str] | None = None, specify_role_ids: list[str] | None = None,
-        visited_label: str | None = None, style: int | None = None,
-        enter: bool | None = None, reply: bool | None = None, anchor: int | None = None,
-        unsupport_tips: str | None = None, button_id: str | None = None,
-        modal: dict | None = None,
-        **extra) -> dict:
-    """构建单按钮 dict（官方 Button 结构）。
-
-    type: 0跳转 1回调 2指令；permission_type: 0指定用户 1管理员 2所有人。
-    """
-    render: dict[str, Any] = {"label": label}
-    render["visited_label"] = visited_label or label
-    if style is not None:
-        render["style"] = style
-    action: dict[str, Any] = {"type": type, "data": data}
-    permission: dict[str, Any] = {"type": permission_type}
-    if specify_user_ids:
-        permission["specify_user_ids"] = specify_user_ids
-    if specify_role_ids:
-        permission["specify_role_ids"] = specify_role_ids
-    action["permission"] = permission
-    for k, v in (("enter", enter), ("reply", reply), ("anchor", anchor),
-                 ("unsupport_tips", unsupport_tips), ("modal", modal)):
-        if v is not None:
-            action[k] = v
-    button: dict[str, Any] = dict(extra)
-    if button_id:
-        button["id"] = button_id
-    button["render_data"] = render
-    button["action"] = action
-    return button
-
-
-class Keyboard:
-    """链式构建 keyboard 段：kb().row(b1, b2).row(b3).build()。"""
-
-    def __init__(self):
-        self._rows: list[dict] = []
-        self._template_id: str | None = None
-
-    def template(self, template_id: str) -> "Keyboard":
-        """使用平台预设键盘模板（与自定义 rows 互斥）。"""
-        self._template_id = template_id
-        return self
-
-    def row(self, *buttons: dict) -> "Keyboard":
-        if buttons:
-            self._rows.append({"buttons": list(buttons)})
-        return self
-
-    def build(self) -> dict:
-        if self._template_id:
-            return {"keyboard": {"id": self._template_id}}
-        return {"keyboard": {"content": {"rows": self._rows}}}
 
 
 def reference(ref_id: str | None = None, **extra) -> dict:

@@ -1,4 +1,4 @@
-"""QQ 官方扩展的 SDK v1 服务门面，接入方式见 README。"""
+"""QQ 官方扩展的 SDK v2 服务门面，接入方式见 README。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ __all__ = [
     "QQOfficeService",
 ]
 
-SERVICE_API_VERSION = 1
+SERVICE_API_VERSION = 2
 
 # 试点固定能力标识（共享约定第 5 节）；features 表示实现支持，
 # 不代表账号已获平台权限或当前可执行。
@@ -71,8 +71,6 @@ class QQOfficeService:
         # 构建器为纯函数/类（产出普通 dict/str），不携带服务状态；
         # 关闭后仍可用于本地组装 payload（发送会经视图再次核验来源）。
         self.md = builders.md
-        self.kb = builders.Keyboard
-        self.btn = builders.btn
         self.reference = builders.reference
         self.md_image = builders.md_image
 

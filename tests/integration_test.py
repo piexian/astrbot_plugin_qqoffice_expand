@@ -225,8 +225,8 @@ async def test_event_source_and_ack():
     # 通过挂载的 on_xxx handler 触发（等同网关事件进来）
     for pid in ("a", "b"):
         route = svc.routes.route_of(pid)
-        handler = getattr(route.client, "on_interaction_create")
-        await handler({"id": f"EV-{pid}", "d": {"id": f"I-{pid}", "type": 11, "user_openid": "U"}})
+        handler = getattr(route.client, "on_qqoffice_interaction_create")
+        await handler({"id": f"EV-{pid}", "d": {"id": f"I-{pid}", "type": 12, "user_openid": "U"}})
     await asyncio.gather(*svc.event_bus._tasks)
     await asyncio.sleep(0.05)
     t("扩展事件携带不可变来源并分发", len(got_global) == 2 and all(e.source for e in got_global))
@@ -234,7 +234,7 @@ async def test_event_source_and_ack():
     t("自动 ACK 使用来源机器人", sorted(acked) == [("a", "I-a"), ("b", "I-b")])
     # 同 id 幂等
     route_a = svc.routes.route_of("a")
-    await route_a.client.on_interaction_create({"id": "EV-a", "d": {"id": "I-a", "type": 11, "user_openid": "U"}})
+    await route_a.client.on_qqoffice_interaction_create({"id": "EV-a", "d": {"id": "I-a", "type": 12, "user_openid": "U"}})
     await asyncio.gather(*svc.event_bus._tasks)
     t("同机器人同 interaction_id 只应答一次", acked.count(("a", "I-a")) == 1)
     state_a = svc.routes.state_for(route_a.robot_key)
@@ -269,9 +269,9 @@ async def test_ack_semantics():
     async def fast_wait_for(coro, timeout):
         return await real_wait_for(coro, timeout=0.05)
     route = svc.routes.route_of("a")
-    h = getattr(route.client, "on_interaction_create")
+    h = getattr(route.client, "on_qqoffice_interaction_create")
     with patch.object(evmod.asyncio, "wait_for", fast_wait_for):
-        await h({"id": "E1", "d": {"id": "I-T", "type": 11, "user_openid": "U"}})
+        await h({"id": "E1", "d": {"id": "I-T", "type": 12, "user_openid": "U"}})
         await asyncio.gather(*svc.event_bus._tasks, return_exceptions=True)
     state = svc.routes.state_for(route.robot_key)
     t("超时按已应答处理（settle，不永久卡 pending）",
@@ -281,7 +281,7 @@ async def test_ack_semantics():
     async def fail_ack(view, iid, phase=None):
         raise RuntimeError("no source")
     svc.event_bus.set_ack_caller(fail_ack)
-    await h({"id": "E2", "d": {"id": "I-F", "type": 11, "user_openid": "U"}})
+    await h({"id": "E2", "d": {"id": "I-F", "type": 12, "user_openid": "U"}})
     await asyncio.gather(*svc.event_bus._tasks)
     t("确定性失败回收预留", state.acks.state_of("I-F") is None)
     await svc.patcher.stop()
@@ -411,13 +411,13 @@ async def test_shared_quota_and_gc():
     v1, v2 = svc.instance_view("a1"), svc.instance_view("a2")
     await v1.group.send("G1", "hi", msg_id="M1")
     state = svc.routes.state_for(svc.routes.route_of("a1").robot_key)
-    t("同身份共享被动窗口", state.windows._records[("group", "G1", "M1")][1] == 1)
+    t("同身份共享被动窗口", state.windows._records[("group", "G1", "M1")].count == 1)
     await v2.group.send("G1", "hi", msg_id="M1")
-    t("第二实例沿用同一计数", state.windows._records[("group", "G1", "M1")][1] == 2)
+    t("第二实例沿用同一计数", state.windows._records[("group", "G1", "M1")].count == 2)
     # 禁用一实例不清状态
     manager._inst_map.pop("a1")
     svc.routes.refresh_all()
-    assert state.windows._records[("group", "G1", "M1")][1] == 2
+    assert state.windows._records[("group", "G1", "M1")].count == 2
     t("禁用实例不清除未过期计数", True)
     await svc.patcher.stop()
 

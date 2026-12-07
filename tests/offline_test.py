@@ -34,12 +34,7 @@ def t(name, cond, detail=None):
 t("md content", builders.md("# 标题") == {"markdown": {"content": "# 标题"}})
 t("md template", builders.md(template_id="tpl_1", params={"title": "hi"}) ==
   {"markdown": {"custom_template_id": "tpl_1", "params": [{"key": "title", "values": ["hi"]}]}})
-b = builders.btn("确认", data="/ok", enter=True, button_id="b1")
-t("btn shape", b["action"]["data"] == "/ok" and b["render_data"]["label"] == "确认" and b["action"]["enter"] is True)
-kb = builders.Keyboard().row(b, builders.btn("取消", data="/no")).build()
-t("kb rows", len(kb["keyboard"]["content"]["rows"][0]["buttons"]) == 2)
-kb2 = builders.Keyboard().template("tpl").build()
-t("kb template", kb2 == {"keyboard": {"id": "tpl"}})
+t("按钮构建器不再由扩展导出", not any(hasattr(builders, name) for name in ("btn", "Keyboard")))
 t("reference", builders.reference("REFIDX_x") == {"message_reference": {"message_id": "REFIDX_x"}})
 t("md_image explicit", builders.md_image("https://a.com/1.png", width=100, height=50) == "![#100px #50px](https://a.com/1.png)")
 
@@ -84,7 +79,7 @@ t("ep default", resolve_endpoint_key("GET", "/some/new/endpoint", None) == "defa
 w = PassiveWindows()
 t("window fresh", w.check("group", "T", "m1")[0])
 for _ in range(5):
-    assert w.reserve("group", "T", "m1")
+    assert w.reserve("group", "T", "m1")[0]
 ok1, why1 = w.check("group", "T", "m1")
 t("window count cap", not ok1 and "上限" in why1)
 w.record = None  # 确认旧接口已移除
@@ -300,7 +295,7 @@ async def bus_test():
     got, any_got = [], []
     unsub, _ = bus.on("INTERACTION_CREATE", lambda e: got.append(e))
     bus.on_any(lambda e: any_got.append(e))
-    ev = normalize_event("interaction_create", {"d": {"id": "I-1", "type": 11, "user_openid": "U"}})
+    ev = normalize_event("interaction_create", {"d": {"id": "I-1", "type": 12, "user_openid": "U"}})
     ev.source = None   # 无来源：不 ACK 但正常分发
     await bus.emit(ev)
     await bus.emit(ev)

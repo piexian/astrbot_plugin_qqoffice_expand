@@ -51,6 +51,11 @@ ERROR_ADVICE: dict[int, str] = {
     40034128: "被动回复时间或次数超限：改用主动消息",
     40062003: "撤回无权限：需机器人为群管理员或仅撤回自己的消息",
     40064004: "已超出消息撤回时限（2 分钟）",
+    40064009: "群消息已被其他成员撤回，无需再次撤回",
+    40064010: "群消息已被本机器人撤回，不能重复操作",
+    40103012: "请群主为机器人打开“移除群成员”权限开关",
+    40103011: "请在 WEB 管理端为机器人打开“移除群成员”开关",
+    40184001: "用户与当前机器人无好友关系，无法查询用户资料",
     11253: "应用无接口访问权限：该接口仅白名单机器人可用，联系平台运营申请",
     40093001: "文件上传或分片转存失败：按 upload_config 的重试间隔与时限重试",
     40093002: "当日上传容量超限（每日累计 2G）：请明日再试或改用外链 URL",
@@ -87,8 +92,13 @@ ERROR_ADVICE: dict[int, str] = {
 
 RATE_LIMITED_CODES = frozenset({429, 40034100})
 TOKEN_EXPIRED_CODES = frozenset({11244})
-# 官方 biz 码形态：4003xxxx / 4005xxxx / 4009300x（8 位）、220xx、63000x、11244、11253
-_CODE_RE = _re.compile(r"\b(11244|11253|220\d\d|4003\d{4}|4005\d{4}|4009300[12]|63000\d)\b")
+_RETRYABLE_TEXT_CODES = RATE_LIMITED_CODES | TOKEN_EXPIRED_CODES
+# 纯文本只认明确登记的终态码；其他已知码段用于 SDK 异常和结构化消息。
+_CODE_RE = _re.compile(
+    r'''(?:(?P<label>\b(?:biz)?code|错误码)["']?(?:\s*[:=：]\s*|\s+)["']?)?'''
+    r"\b(?P<code>(?P<terminal>40064009|40064010|4010301[12]|40184001)|11244|11253|220\d\d|"
+    r"4003\d{4}|4005\d{4}|4009300[12]|63000\d)\b", _re.IGNORECASE | _re.ASCII,
+)
 
 _UPLOAD_DAILY_LIMIT_CODE = 40093002
 
@@ -157,10 +167,18 @@ class TransportNotReady(QQOfficeRoutingError):
 class UploadDailyLimitExceeded(QQOfficeAPIError):
     """当日上传容量超限（40093002）。"""
 
-def extract_biz_code(text: str) -> int | None:
-    """从错误文本/响应体中提取官方 biz 错误码。"""
-    m = _CODE_RE.search(text or "")
-    return int(m.group(1)) if m else None
+def extract_biz_code(text: str, *, terminal_only: bool = False, labelled_only: bool = False) -> int | None:
+    """优先取文本中标为 code 的业务码，避免把其他数字当作明确拒绝。"""
+    fallback = None
+    for match in _CODE_RE.finditer(text or ""):
+        if terminal_only and not match["terminal"]:
+            continue
+        code = int(match["code"])
+        if match["label"]:
+            return code
+        if not labelled_only and fallback is None:
+            fallback = code
+    return fallback
 
 def from_http_response(status: int, body, headers=None) -> QQOfficeAPIError | QQOfficeGatewayError | None:
     """把一次非 2xx 的 HTTP 响应归一为标准异常；2xx 正常响应返回 None。
@@ -169,6 +187,7 @@ def from_http_response(status: int, body, headers=None) -> QQOfficeAPIError | QQ
     """
     headers = headers or {}
     trace_id = headers.get("x-tps-trace-id") if hasattr(headers, "get") else None
+    gateway = status == 429 or status >= 500
 
     if 200 <= status < 300 and isinstance(body, (dict, list, type(None))):
         # 鉴权等调用会直接传入成功响应；正数业务 code 仍按错误处理。
@@ -176,17 +195,26 @@ def from_http_response(status: int, body, headers=None) -> QQOfficeAPIError | QQ
             return None
 
     # 网关/CDN 会返回 HTML 错误页，按 JSON 解析会崩
+    message = ""
     if isinstance(body, str):
         stripped = body.strip()
-        if stripped.startswith("<") or "text/html" in str(headers.get("content-type", "")):
+        if stripped.startswith("<") or "text/html" in str(headers.get("content-type", "")).lower():
             hint = _re.sub(r"\s+", " ", stripped[:120])
             return QQOfficeGatewayError(status, trace_id, hint)
         try:
-            body = _json.loads(stripped)
-        except (ValueError, TypeError):
-            if status >= 500 or status == 429:
-                return QQOfficeGatewayError(status, trace_id, stripped[:120])
-            return QQOfficeAPIError(status, stripped[:200], raw=body)
+            decoded = _json.loads(stripped)
+        except ValueError:
+            decoded = stripped
+        if isinstance(decoded, dict):
+            body = decoded
+        else:
+            message = stripped[:200]
+            if isinstance(decoded, str) and decoded.lstrip().startswith("<"):
+                return QQOfficeGatewayError(status, trace_id, decoded[:120])
+            if isinstance(decoded, str) or type(decoded) is int:
+                code = extract_biz_code(str(decoded), terminal_only=True, labelled_only=gateway)
+                if code is not None:
+                    return _build(status, code, message, body)
 
     if isinstance(body, dict):
         code = body.get("code")
@@ -194,12 +222,13 @@ def from_http_response(status: int, body, headers=None) -> QQOfficeAPIError | QQ
         if code is not None:
             return _build(status, int(code), message, body)
         # 部分接口错误体只有 message
-        embedded = extract_biz_code(message)
-        if embedded is not None:
+        embedded = extract_biz_code(message, labelled_only=gateway)
+        if embedded is not None and not (gateway and embedded in _RETRYABLE_TEXT_CODES):
             return _build(status, embedded, message, body)
-        return QQOfficeAPIError(status, message or f"HTTP {status}", raw=body)
 
-    return QQOfficeAPIError(status, f"HTTP {status}", raw=body)
+    if gateway:
+        return QQOfficeGatewayError(status, trace_id, message[:120])
+    return QQOfficeAPIError(status, message or f"HTTP {status}", raw=body)
 
 def _build(status: int, code: int, message: str, raw) -> QQOfficeAPIError | QQOfficeGatewayError:
     if code == _UPLOAD_DAILY_LIMIT_CODE:
@@ -217,10 +246,6 @@ def from_exception(exc: Exception) -> QQOfficeAPIError | QQOfficeGatewayError | 
     if isinstance(exc, QQOfficeError):
         return exc
     text = str(exc)
-    code = extract_biz_code(text)
-    lower = text.lower()
-    if code == _UPLOAD_DAILY_LIMIT_CODE:
-        return UploadDailyLimitExceeded(code, text, raw=exc)
     # botpy.errors 均为 RuntimeError 子类，按类名映射状态码（不 isinstance，避免 core 依赖 botpy）
     cls = type(exc).__name__
     status_map = {
@@ -231,8 +256,13 @@ def from_exception(exc: Exception) -> QQOfficeAPIError | QQOfficeGatewayError | 
         "ServerError": 500,
     }
     status = status_map.get(cls)
-    if "text/html" in lower or (text.lstrip().startswith("<") and len(text) < 2000):
+    if "text/html" in text.lower() or text.lstrip().startswith("<"):
         return QQOfficeGatewayError(status or 502, None, text[:120])
+    code = extract_biz_code(text)
+    if code in _RETRYABLE_TEXT_CODES:
+        code = extract_biz_code(text, labelled_only=True)
+        if code is None and status == 500:
+            return QQOfficeGatewayError(status, None, text[:120])
     if code is not None or status is not None:
         return _build(status or 500, code or 0, text, exc)
     return None

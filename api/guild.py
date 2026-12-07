@@ -17,7 +17,7 @@ class GuildAPI:
 
     async def send(self, channel_id: str, *, content: str | None = None,
                    embed: dict | None = None, ark: dict | None = None,
-                   markdown: dict | None = None, keyboard: dict | None = None,
+                   markdown: dict | None = None,
                    message_reference: dict | None = None,
                    msg_id: str | None = None, event_id: str | None = None,
                    msg_seq: int | None = None,
@@ -33,8 +33,6 @@ class GuildAPI:
             body["ark"] = ark
         if markdown is not None:
             body["markdown"] = markdown
-        if keyboard is not None:
-            body["keyboard"] = keyboard
         if message_reference is not None:
             body["message_reference"] = message_reference
         if msg_id:

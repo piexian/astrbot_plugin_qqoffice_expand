@@ -29,6 +29,7 @@ ENDPOINT_LIMITS: dict[str, tuple[int, float]] = {
     "group.upload_prepare": (10, 1.0),
     "group.upload_part_finish": (10, 1.0),
     "interactions.ack": (50, 1.0),
+    "c2c.info": (10, 1.0),
     "group.info": (30, 60.0),
     "group.bot_state": (30, 60.0),
     "group.join_requests": (30, 60.0),

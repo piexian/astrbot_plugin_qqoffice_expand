@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SDK v1 公开门面回归（core/plugin_service.py + main.Main.get_service）。
+"""SDK v2 公开门面回归（core/plugin_service.py + main.Main.get_service）。
 
 按共享约定验证：原生发现协议、版本协商、状态快照无副作用、wait_ready
 超时/关闭、terminate 生命周期、重载后旧服务失效、门面绑定路由与委托。
@@ -152,8 +152,8 @@ async def test_discovery_and_version():
         t(
             "构造后即可取得服务且为同一对象",
             svc.get_service() is s1
-            and svc.get_service(1) is s1
-            and svc.get_service(api_version=1) is s1,
+            and svc.get_service(2) is s1
+            and svc.get_service(api_version=2) is s1,
         )
         status = s1.get_status()
         t(
@@ -165,14 +165,14 @@ async def test_discovery_and_version():
         )
         t(
             "最低字段齐全（api_version/instance_id/state/ready/reason）",
-            status["api_version"] == 1
+            status["api_version"] == 2
             and isinstance(status["instance_id"], str)
             and status["instance_id"],
             status,
         )
         t("初始化前无实例快照", status["instances"] == {}, status["instances"])
-        # 版本协商：仅真正的 int 1；bool/其他类型/其他值明确拒绝
-        for bad in (2, 0, True, False, "1", 1.0, None):
+        # 仅接受当前整数版本；v1 没有兼容门面。
+        for bad in (1, 0, True, False, "2", 2.0, None):
             try:
                 svc.get_service(bad)
                 raised = False
@@ -184,10 +184,10 @@ async def test_discovery_and_version():
         # capabilities：试点固定能力标识
         cap = s1.capabilities()
         t(
-            "capabilities 为 api_version=1 + 固定 features",
+            "capabilities 为 api_version=2 + 固定 features",
             cap
             == {
-                "api_version": 1,
+                "api_version": 2,
                 "features": [
                     "qq.instance",
                     "qq.events",
@@ -370,7 +370,7 @@ async def test_terminate_and_closed_refs():
             and status["reason"] == "service_closed",
             status,
         )
-        t("关闭后 capabilities 仍可查询", facade.capabilities()["api_version"] == 1)
+        t("关闭后 capabilities 仍可查询", facade.capabilities()["api_version"] == 2)
         # 新业务全部拒绝：稳定 code=service_closed
         for name, call in (
             ("instance", lambda: facade.instance("A")),
@@ -510,18 +510,19 @@ async def test_facade_binding_routing():
             (got, (len(received), len(any_received))),
         )
         # 构建器委托：与 core.builders 产物一致
-        btn = facade.btn("签到", data="/签到", enter=True)
-        t(
-            "md/btn/reference 委托产物一致",
-            facade.md("# 标题\n正文") == B.md("# 标题\n正文")
-            and btn == B.btn("签到", data="/签到", enter=True)
-            and facade.reference("REFIDX_x") == B.reference("REFIDX_x"),
-        )
-        t(
-            "kb 链式构建可用",
-            facade.kb().row(btn).build()
-            == {"keyboard": {"content": {"rows": [{"buttons": [btn]}]}}},
-        )
+        t("md/reference 委托产物一致", facade.md("# 标题") == B.md("# 标题")
+          and facade.reference("REFIDX_x") == B.reference("REFIDX_x"))
+        t("门面和插件入口不再提供按钮构建器",
+          all(not hasattr(obj, name) for obj in (facade, svc) for name in ("btn", "kb")))
+        view = facade.instance("A")
+        t("发送接口不再声明专用 keyboard 参数",
+          all("keyboard" not in inspect.signature(fn).parameters for fn in (view.send_rich, view.guild.send)))
+        keyboard = {"id": "template-id"}
+        await view.send_rich(scene="c2c", target_openid="U", content="内容", extra={"keyboard": keyboard})
+        await view.guild.send("C", extra={"keyboard": keyboard})
+        await view.call("POST", "/channels/C/messages", json={"keyboard": keyboard})
+        t("通用 extra 与 call 保留原始 keyboard 字段",
+          all(call[2]["json"]["keyboard"] == keyboard for call in current.client.http.calls[-3:]))
         # 引用：ref_from_event 按来源机器人命名空间入库
         event = NS(
             get_platform_id=lambda: "A",

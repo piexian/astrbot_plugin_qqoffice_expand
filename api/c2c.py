@@ -34,11 +34,17 @@ class C2CAPI(MediaAPI):
     def __init__(self, client):
         self._client = client
 
+    async def info(self, user_openid: str, *, extra: dict | None = None) -> dict:
+        """查询当前机器人好友的基本资料（10 QPS）。"""
+        return await self._client.call(
+            "GET", "/v2/users/{user_openid}/info",
+            path_params={"user_openid": user_openid}, params=extra,
+        )
+
     async def send(self, openid: str, content: str, *, msg_id: str | None = None,
                    event_id: str | None = None, msg_seq: int | None = None,
                    extra: dict | None = None) -> dict:
-        """发送单聊文本消息（msg_type=0）。富消息用视图的 send_rich。
-        被动窗口 60 分钟/4 次（与群 5 分钟/5 次不同）。"""
+        """发送单聊文本；用群消息 msg_id 私回原发送者时与群内回复共用额度。"""
         body: dict[str, Any] = {"msg_type": 0, "content": content}
         body.update(extra or {})
         return await self._client.call(
