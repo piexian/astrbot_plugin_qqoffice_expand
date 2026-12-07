@@ -25,6 +25,7 @@ from typing import Any
 
 from . import errors as qo_errors
 from .ack import AckReservation
+from .auth import NEW_DOMAIN
 from .errors import QQOfficeAPIError, QQOfficeGatewayError, QQOfficeNotSupported
 from .http_capture import capture_response_status
 from .token_guard import refresh_access_token, token_snapshot
@@ -44,10 +45,12 @@ __all__ = ["generate_msg_seq", "resolve_endpoint_key", "execute_call",
 DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024   # 官方 file_data 二进制直传上限，超过走分片
 
 _DOT_RE = _re.compile(r"([A-Za-z0-9\u4e00-\u9fff])\.([A-Za-z0-9\u4e00-\u9fff])")
+_USER_INFO_PATH = _re.compile(r"/v2/users/([^/]*)/info(?:[?#].*)?")
 
 
 # 端点 key 解析表（顺序敏感；新端点在此加一行即可）
 _ENDPOINT_PATTERNS: list[tuple[_re.Pattern, str]] = [
+    (_re.compile(r"^/v2/groups/[^/?#]+/info(?:[?#].*)?\Z"), "group.info"),
     (_re.compile(r"/messages/[^/]+$"), "{scene}.message_get_or_recall"),
     (_re.compile(r"/messages$"), "{scene}.send"),
     (_re.compile(r"^/v2/users/[^/]+/stream_messages$"), "c2c.stream"),
@@ -64,7 +67,6 @@ _ENDPOINT_PATTERNS: list[tuple[_re.Pattern, str]] = [
     (_re.compile(r"/member_blacklist$"), "group.blacklist_get_or_set"),
     (_re.compile(r"/restrict_chat_setting$"), "{scene}.mute_get_or_set"),
     (_re.compile(r"join_approval_strategy"), "group.strategy"),
-    (_re.compile(r"/info$"), "{scene}.info"),
     (_re.compile(r"/v2/menu$"), "menu.get_or_put"),
     (_re.compile(r"/v2/panels/[^/]+/target$"), "panels.target"),
     (_re.compile(r"/v2/panels/[^/]+$"), "panels.get_or_write_or_del"),
@@ -77,13 +79,32 @@ _ENDPOINT_PATTERNS: list[tuple[_re.Pattern, str]] = [
 ]
 
 
+def _is_user_info(method: str, path: str, path_params: dict | None = None) -> bool:
+    if method.upper() != "GET" or (match := _USER_INFO_PATH.fullmatch(path)) is None:
+        return False
+    openid = match[1]
+    field = _re.fullmatch(r"\{(\w+)\}", openid)
+    if field:
+        if path_params is None:
+            return True  # 目录也允许按路径模板查询端点键。
+        openid = path_params.get(field[1])
+    if (not isinstance(openid, str) or openid in (".", "..")
+            or not _re.fullmatch(r"[A-Za-z0-9._~-]+", openid)):
+        raise QQOfficeNotSupported("user_openid 必须是非空且安全的单个 URL 路径段")
+    return True
+
+
 def resolve_endpoint_key(method: str, path: str, scene: str | None) -> str:
+    if _is_user_info(method, path):
+        return "c2c.info"
     key_tpl: str | None = None
     for pattern, tpl in _ENDPOINT_PATTERNS:
         if pattern.search(path):
             key_tpl = tpl
             break
     if key_tpl is None:
+        return "default"
+    if key_tpl == "group.info" and method.upper() != "GET":
         return "default"
     if key_tpl == "{scene}.send" and method.upper() != "POST":
         return "default"
@@ -160,6 +181,9 @@ async def execute_call(svc, bound: BoundSource, method: str, path: str,
 async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
                              path, kwargs, http, phase):
     path_params = dict(kwargs.get("path_params") or {})
+    if path_params:
+        # 展开模板前校验 OpenID，防止路径或查询分隔符改变请求目标。
+        _is_user_info(method, path, path_params)
     try:
         full_path = path.format_map(_SafeDict(path_params))
     except ValueError as e:
@@ -193,6 +217,8 @@ async def _execute_call_body(svc, routes, bound, ctx, route, state, method,
 
     inferred_key = resolve_endpoint_key(method, full_path, scene)
     endpoint_key = kwargs.get("endpoint_key") or inferred_key
+    if "c2c.info" in (inferred_key, endpoint_key):
+        endpoint_key = inferred_key
     send_key = inferred_key if destination else endpoint_key
     is_stream = send_key == "c2c.stream"
     is_send = (is_stream or send_key.endswith(".send")
@@ -352,6 +378,8 @@ async def _dispatch(http, method: str, full_path: str, params: dict | None,
         raise QQOfficeNotSupported(f"botpy 不可用: {e}")
 
     route = botpy_http.Route(method, full_path)
+    if _is_user_info(method, full_path):
+        route.DOMAIN = NEW_DOMAIN
     kwargs: dict[str, Any] = {}
     if params:
         kwargs["params"] = params

@@ -19,6 +19,7 @@
 | 能力 | 插件入口 | 契约与官方来源 |
 | --- | --- | --- |
 | 普通与富消息 | `c2c.send`、`group.send`、`qq.send_rich` | [C2C](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：保留现有封装，支持 Markdown 和引用；原始字段可通过 `call` 或 `extra` 传入 |
+| 单聊用户资料 | `qq.c2c.info(user_openid, *, extra=None)` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)：仅可查询当前机器人好友，每个机器人 10 QPS；无好友关系抛 `QQOfficeAPIError`（`40184001`）。原样返回 `username`、`avatar`、`allow_proactive_msg`（可为 `false`）、绑定第三方应用时的 `union_openid` 及其他字段 |
 | 单聊撤回 | `c2c.recall` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)：10 QPS，2 分钟内 |
 | 群撤回 | `group.recall` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)：10 QPS，2 分钟内；群管理员可撤普通成员消息。`40064009` 表示其他成员已撤回，`40064010` 表示本机器人已撤回、不能重复操作；两者均抛出业务错误，不重试 |
 | 输入状态、互动召回 | `c2c.input_notify`、`c2c.wakeup` | 复用单聊发送接口；输入状态最长 60 秒，keepalive 句柄由调用方取消 |

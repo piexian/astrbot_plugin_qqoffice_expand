@@ -20,7 +20,7 @@
 | --- | --- |
 | 多实例路由 | `service.instance(id)` 按配置实例主动调用，`service.for_event(event)` 按事件来源回复；同 AppID 同环境的实例共享配额与去重，不同机器人完全隔离 |
 | 群管理 | 成员列表与详情、批量移除、黑名单、撤回、禁言、入群审批、自动审批策略、群信息与机器人状态 |
-| 单聊 | 独立流式分片、撤回、全参数发送、输入中状态、互动召回、富媒体上传 |
+| 单聊 | 好友资料查询、独立流式分片、撤回、全参数发送、输入中状态、互动召回、富媒体上传 |
 | 上传 | 群聊/单聊富媒体上传；分片预上传、分片确认与合并 |
 | 频道 | 频道与子频道、成员、身份组、权限、禁言、消息与私信、公告、精华、日程、表情表态、音频、论坛、接口授权 |
 | 管理 | 自定义菜单、指令面板、互动应答 |
@@ -154,6 +154,7 @@ cap = service.capabilities()   # {"api_version": 2, "features": ["qq.instance", 
 
 ```python
 qq = service.instance("qq_sales")                    # AstrBot 平台配置 ID
+profile = await qq.c2c.info(user_openid)              # 无需事件；无好友关系时抛出 40184001 业务错误
 await qq.group.send(group_openid, "通知")            # 主动消息
 await qq.invoke("group.recall", openid, message_id)  # 按名称调用命名方法
 resp = await qq.call("GET", "/v2/groups/{group_openid}/info",

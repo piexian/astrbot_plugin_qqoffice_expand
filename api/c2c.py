@@ -34,6 +34,13 @@ class C2CAPI(MediaAPI):
     def __init__(self, client):
         self._client = client
 
+    async def info(self, user_openid: str, *, extra: dict | None = None) -> dict:
+        """查询当前机器人好友的基本资料（10 QPS）。"""
+        return await self._client.call(
+            "GET", "/v2/users/{user_openid}/info",
+            path_params={"user_openid": user_openid}, params=extra,
+        )
+
     async def send(self, openid: str, content: str, *, msg_id: str | None = None,
                    event_id: str | None = None, msg_seq: int | None = None,
                    extra: dict | None = None) -> dict:
