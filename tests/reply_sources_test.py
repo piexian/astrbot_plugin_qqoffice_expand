@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from botpy.connection import ConnectionSession
 
-from main_assembly_test import C, NS, R, adapter, service
+from main_assembly_test import C, NS, R, adapter, native_view, service
 
 
 def message(group="G", sender="U", msg_id="M", timestamp=None):
@@ -37,13 +37,13 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
                     async with service(auto_degrade_proactive=False) as (svc, _, inst):
                         raw = message(group, timestamp=original.isoformat())
                         event = native_event(inst, raw, received_at=clock.time())
-                        direct = svc.instance("A")
+                        direct = svc._instance("A")
                         parser = inst.client._connection.state.parsers[
                             "group_at_message_create" if group else "c2c_message_create"
                         ]
                         parser({"id": "delivery", "d": raw})
                         await direct.c2c.send("U", "59 分钟", msg_id="M", msg_seq=30)
-                        bound = svc.for_event(event)
+                        bound = native_view(svc, inst, event)
                         await bound.send_rich(content="同一条来源消息")
                         self.assertEqual([c[2]["json"]["msg_seq"] for c in inst.client.http.calls], [30, 31])
 
@@ -65,7 +65,7 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaisesRegex(C.QQOfficeAPIError, "过期"):
                             await bound.c2c.send("U", "清理前绑定的视图", msg_id="M")
                         with self.assertRaisesRegex(C.QQOfficeAPIError, "过期"):
-                            await svc.for_event(event).send_rich(content="清理后重新绑定")
+                            await native_view(svc, inst, event).send_rich(content="清理后重新绑定")
                         with self.assertRaisesRegex(C.QQOfficeAPIError, "过期"):
                             await direct.c2c.send("U", "重新观察后仍过期", msg_id="M")
                         self.assertEqual(len(inst.client.http.calls), 2)
@@ -79,7 +79,7 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
             svc.refresh()
             for bot, group, limit in ((inst, "G", 50), (inst, "H", 5), (other, "G", 5)):
                 with self.subTest(appid=bot.appid, group=group):
-                    bound = svc.for_event(native_event(bot, message(group)))
+                    bound = native_view(svc, bot, native_event(bot, message(group)))
                     calls = bot.client.http.calls
                     start = len(calls)
                     for i in range(limit):
@@ -93,8 +93,8 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
                                      list(range(100, 100 + limit)))
                     self.assertTrue(all(c[2]["json"].get("msg_id") == "M" for c in calls[start:]))
 
-            private = svc.for_event(native_event(inst, message(group=None)))
-            direct = svc.instance("A")
+            private = native_view(svc, inst, native_event(inst, message(group=None)))
+            direct = svc._instance("A")
             with self.assertRaisesRegex(C.QQOfficeNotSupported, "多个来源"):
                 await direct.c2c.send("U", "群或单聊同 ID", msg_id="M")
             for i in range(3):
@@ -108,8 +108,8 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_messages_to_original_sender_can_use_group_source(self):
         async with service() as (svc, _, inst):
-            bound = svc.for_event(native_event(inst, message()))
-            direct = svc.instance("A")
+            bound = native_view(svc, inst, native_event(inst, message()))
+            direct = svc._instance("A")
             for path, extra in (("/v2/users/OTHER/messages", {}), ("/v2/groups/OTHER/messages", {}),
                                 ("/v2/groups/G/stream_messages", {}),
                                 ("/v2/users/U/stream_messages", {}),
@@ -121,7 +121,7 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
                 await bound.call("POST", "/v2/users/OTHER/messages", target_openid="U", msg_id="M")
             with self.assertRaises(C.QQOfficeNotSupported):
                 await direct.send_rich(scene="c2c", target_openid="OTHER", msg_id="M", media=b"image")
-            svc.for_event(native_event(inst, message(sender=None, msg_id="NO_AUTHOR")))
+            native_view(svc, inst, native_event(inst, message(sender=None, msg_id="NO_AUTHOR")))
             with self.assertRaises(C.QQOfficeNotSupported):
                 await direct.c2c.send("U", "作者不明", msg_id="NO_AUTHOR")
             with self.assertRaisesRegex(C.QQOfficeNotSupported, "字符串"):
@@ -154,7 +154,7 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
             inst.webhook_helper = NS(_connection=connection)
             pm._inst_map["WH"] = {"inst": inst}
             svc.refresh()
-            view = svc.instance("WH")
+            view = svc._instance("WH")
             robot_key = view.robot_key
             wrapped = connection.parser["group_at_message_create"]
             svc.refresh()
@@ -177,7 +177,7 @@ class ReplySourcesTests(unittest.IsolatedAsyncioTestCase):
             raw = message()
             now = datetime.fromisoformat(raw["timestamp"]).timestamp() + 59 * 60
             with patch.object(R, "time", NS(time=lambda: now, monotonic=lambda: now)):
-                view = svc.for_event(native_event(inst, raw))
+                view = native_view(svc, inst, native_event(inst, raw))
                 state = svc.routes.state_for(view.robot_key)
 
                 async def expire(*args, **kwargs):

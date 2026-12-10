@@ -6,23 +6,23 @@
 
 ## 通用约定
 
-- `视图.call()` 和命名方法保留 JSON 对象与数组（包括 `application/json; charset=utf-8`），顶层正整数 `code` 即使没有 `message` 也按业务错误处理。确认收到的空 2xx 正文返回 `{}`；超时、非空非法 JSON、标量和 HTML 均报错，结果未知的写请求不自动重发。
+- `root.call(binding, method, path, options)` 和命名方法保留 JSON 对象与数组（包括 `application/json; charset=utf-8`），顶层正整数 `code` 即使没有 `message` 也按业务错误处理。确认收到的空 2xx 正文返回 `{}`；超时、非空非法 JSON、标量和 HTML 均报错，结果未知的写请求不自动重发。
 - `extra` 用于补充官方字段；GET 合并进查询参数，写接口合并进 JSON。频道撤回的 `extra` 合并进查询参数；`menu_put` 的 `extra` 沿用原约定合并进 `menu`。
 - 不自动遍历所有分页、不自动拆分批量管理请求，也不把部分失败转换成全成功。调用方决定操作范围并检查返回结果。
-- 所有公开方法自动注册为 `group.*`、`c2c.*`、`guild.*`、`manage.*`，可在绑定视图上用 `qq.invoke()` 调用。
-- 方法目录只构建一次；调用前以绑定视图（配置实例 ID + 机器人身份 + 运行代次）解析到本体适配器当前的 botpy HTTP，实例缺失/身份改绑/传输未就绪时明确报错（见 README 多实例语义）。自建 HTTP 兜底已移除：请求一律经由本体适配器。
-- 扩展事件视图的自动回复字段：msg_id 取消息 id（含频道消息）；event_id 仅在事件类型属于官方允许集合（GROUP_ADD_ROBOT/GROUP_MSG_RECEIVE/INTERACTION_CREATE/C2C_MSG_RECEIVE/FRIEND_ADD）时推断，并按同一 EVENT_ID_SCOPES 校验；其余事件不伪造 event_id，也不跳过主动消息配额。引用查询按事件来源核验，过期事件不返回新机器人命名空间的引用。
+- 以下用 `group`、`c2c`、`guild`、`manage` 表示四个业务服务的句柄。每个方法的第一个参数是来源 `binding`；也可以用根服务 `root.invoke(binding, name, args, kwargs)` 按名称调用。
+- 扩展在每次调用前核验当前适配器、机器人身份及事件来源，再使用宿主的 botpy HTTP。实例不可用、身份改绑或传输未就绪时会报错。
+- 扩展事件引用的自动回复字段：msg_id 取消息 id（含频道消息）；event_id 仅在事件类型属于官方允许集合（GROUP_ADD_ROBOT/GROUP_MSG_RECEIVE/INTERACTION_CREATE/C2C_MSG_RECEIVE/FRIEND_ADD）时推断，并按同一 EVENT_ID_SCOPES 校验；其余事件不伪造 event_id，也不跳过主动消息配额。引用查询按事件来源核验，过期事件不返回新机器人命名空间的引用。
 - 文档明确给出频率的接口使用对应限流。未注明频率的旧频道管理接口使用默认桶，仍由服务端权限和频控规则裁决。
 
 ## 私聊与群聊
 
 | 能力 | 插件入口 | 契约与官方来源 |
 | --- | --- | --- |
-| 普通与富消息 | `c2c.send`、`group.send`、`qq.send_rich` | [C2C](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：保留现有封装，支持 Markdown 和引用；原始字段可通过 `call` 或 `extra` 传入 |
-| 单聊用户资料 | `qq.c2c.info(user_openid, *, extra=None)` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)：仅可查询当前机器人好友，每个机器人 10 QPS；无好友关系抛 `QQOfficeAPIError`（`40184001`）。原样返回 `username`、`avatar`、`allow_proactive_msg`（可为 `false`）、绑定第三方应用时的 `union_openid` 及其他字段 |
+| 普通与富消息 | `c2c.send`、`group.send`、`root.send_rich` | [C2C](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)：保留现有封装，支持 Markdown 和引用；原始字段可通过 `call` 或 `extra` 传入 |
+| 单聊用户资料 | `c2c.info(binding, user_openid, *, extra=None)` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)：仅可查询当前机器人好友，每个机器人 10 QPS；无好友关系抛 `QQOfficeAPIError`（`40184001`）。原样返回 `username`、`avatar`、`allow_proactive_msg`（可为 `false`）、绑定第三方应用时的 `union_openid` 及其他字段 |
 | 单聊撤回 | `c2c.recall` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)：10 QPS，2 分钟内 |
 | 群撤回 | `group.recall` | [官方文档](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)：10 QPS，2 分钟内；群管理员可撤普通成员消息。`40064009` 表示其他成员已撤回，`40064010` 表示本机器人已撤回、不能重复操作；两者均抛出业务错误，不重试 |
-| 输入状态、互动召回 | `c2c.input_notify`、`c2c.wakeup` | 复用单聊发送接口；输入状态最长 60 秒，keepalive 句柄由调用方取消 |
+| 输入状态、互动召回 | `c2c.input_notify`、`c2c.wakeup` | 复用单聊发送接口；输入状态最长 60 秒，持续发送时须提供 `owner_plugin_id`；用返回的任务 ID 调用 `root.input_status()` 或 `root.cancel_input()` |
 | 独立流式分片 | `c2c.stream_send` | [stream_messages](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html)：50 QPS，`index` 从 0 递增，结束片 `input_state=10`；首片响应 `id` 用作续片 `stream_msg_id` |
 | 普通上传 | `c2c.upload`、`group.upload` | [单聊 files](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_files.post.html)、[群聊 files](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html)：50 QPS；本地直传自动带 `file_name`（二进制直传必填），超过 5MB 自动改走分片链路 |
 | 素材图片 | `manage.material_prepare`、`manage.material_complete`、`manage.material_list`、`manage.material_delete`、`manage.material_upload` | [素材管理](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html)：图片 ≤10MB（png/jpeg/gif/webp），单机器人 100 张、90 天滑动过期；`material_upload` 一步返回 Markdown 可用的 `qqbot-media://` 引用 |
@@ -34,7 +34,7 @@ AstrBot 基线已有 `send_streaming(generator)`，使用 `/messages` 上的旧 
 
 分片控制接口供需要控制上传流程的插件使用：计算校验值 → `upload_prepare` → 按返回的 `parts` 向预签名 URL 执行 PUT → 每片 `upload_part_finish` → `upload_complete`。大小字段按官方要求发送字符串，`md5_10m` 取前 **10002432 字节**。预签名 PUT、并发和重试由调用方依据 `upload_config` 管理；普通发送仍可使用 AstrBot 的现有完整分片上传流程。`c2c.upload`/`group.upload` 遇到超过 5MB 的本地文件时自动走同一条分片链路（含 `file_name`），调用方无需自行分流。
 
-素材图片用于 Markdown 消息：`url = (await qq.manage.material_upload("kline.png"))["url"]`，随后在 markdown content 中以 `![说明 #宽px #高px](url)` 引用；与公网图片 URL 可混用。
+素材图片用于 Markdown 消息：`url = (await manage.material_upload(binding, "kline.png"))["url"]`，随后在 markdown content 中以 `![说明 #宽px #高px](url)` 引用；与公网图片 URL 可混用。
 
 主动配额按场景分开：[官方规则](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)中群聊认证主体 60/分钟、未认证 30/分钟；C2C 认证主体 10/秒、未认证 5/秒且 30/分钟。两种场景各有单关系 20/分钟、1000/天限制。频道不套用这些 QQ 私聊/群聊配额，文字子频道的 5/秒限制按子频道计数；频道可配置主动额度及私信每日额度由服务端裁决。
 
@@ -52,7 +52,7 @@ card = {
         "pic_url": "https://example.com/events.png",
     },
 }
-await service.for_event(event).send_rich(extra={"msg_type": 8, "card": card})
+await root.send_rich(event.get_extra("qqoffice_source"), extra={"msg_type": 8, "card": card})
 ```
 
 群文本和 Markdown 可使用 `<qqbot-at-everyone />` 提醒全体成员。机器人本身必须是群管理员，每个群每个自然日限发一次；这与开发者管理群的 50 次被动回复额度是两条不同的规则。见[群聊文本交互](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html)。
@@ -79,7 +79,7 @@ await service.for_event(event).send_rich(extra={"msg_type": 8, "card": card})
 
 ## 频道管理
 
-以下入口均位于绑定视图的 `qq.guild`；`qq.manage.me()` 为机器人全局信息。频道成员使用 `user_id`，与 QQ 群的 `member_openid` 分开。
+以下频道方法由 `qq-guild` 提供；机器人全局信息由 `qq-manage` 的 `me(binding)` 提供。频道成员使用 `user_id`，与 QQ 群的 `member_openid` 分开。
 
 | 能力 | 命名方法 | 主要契约与官方来源 |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ await service.for_event(event).send_rich(extra={"msg_type": 8, "card": card})
 | 论坛 | `threads`、`thread_info/create/delete` | [列表](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_threads_list.html)、[详情](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/get_thread.html)、[发表](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/put_thread.html)、[删除](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/delete_thread.html)：私域；发表使用 PUT，format 1文本/2HTML/3Markdown/4JSON |
 | 接口授权 | `api_permissions`、`api_permission_demand` | [查询](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/get_guild_api_permission.html)、[申请](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/api_permissions/post_api_permission_demand.html)：申请会发送授权链接，默认每频道每天 3 条 |
 
-频道单条消息查询和历史列表本次仅找到[官方 SDK 文档](https://bot.q.qq.com/wiki/develop/pythonsdk/api/message/get_message.html)，没有据此推定当前开放范围或新增历史分页契约，因此未增加专用方法。已具备权限的调用方仍可使用视图的 `call()`。
+频道单条消息查询和历史列表本次仅找到[官方 SDK 文档](https://bot.q.qq.com/wiki/develop/pythonsdk/api/message/get_message.html)，没有据此推定当前开放范围或新增历史分页契约，因此未增加专用方法。已具备权限的调用方仍可使用 `root.call(binding, method, path, options)`。
 
 ## 机器人菜单、面板与互动
 
@@ -113,23 +113,24 @@ await service.for_event(event).send_rich(extra={"msg_type": 8, "card": card})
 
 ## 事件补丁与边界
 
-- QQ 群加入、退出、申请事件的 `member_openid` 会归一到 `ev.member_openid`。
-- 频道创建/变更/删除的 `d.id` 是频道 ID；子频道对应事件的 `d.id` 是子频道 ID。原始字段完整保存在 `ev.raw`，SDK 包装对象仍保留在 `ev.obj`。
-- 频道用户归一为 `ev.user_id`；表态和撤回等目标消息归一为 `ev.message_id`。撤回从嵌套 `message` 读取频道、作者和消息 ID；网关最外层 ID 独立保留为 `payload_id`。
+- 群加入、退出、申请事件的成员 ID 在 `event["member_openid"]` 中；频道用户 ID 在 `event["user_id"]` 中。
+- `event["raw"]` 保存可序列化的原始字段。频道和子频道变更沿用原始 `d.id`；表态和撤回的目标消息 ID 在 `event["message_id"]` 中，网关事件 ID 单独保存在 `event["payload_id"]` 中。
 - 群事件下发 `union_group_openid` 时，可用它关联已绑定的第三方应用；调用群接口仍用 `group_openid`。普通消息的昵称和头像从宿主保留的 `author` 字段读取。
 - 补丁同时覆盖已有 WS state 和 Webhook helper 缓存的 state；重复挂载不叠加，卸载恢复本插件拥有的处理器与 parser。
-- 新增频道成员、普通频道消息/撤回、私信撤回、论坛、开放论坛、音频和音视频成员事件。频道扩展位按专属订阅者启用，`on_any` 不自动申请全部私域权限；首次订阅后需让 WS 重连或重载适配器，identify 才会携带新位。权限降级不剔除 AstrBot 已有的 1<<12、1<<25、1<<30。
+- 新增频道成员、普通频道消息/撤回、私信撤回、论坛、开放论坛、音频和音视频成员事件。频道扩展位按专属订阅者启用，订阅所有事件 不自动申请全部私域权限；首次订阅后需让 WS 重连或重载适配器，identify 才会携带新位。权限降级不剔除 AstrBot 已有的 1<<12、1<<25、1<<30。
 - 事件位以[官方 Intents 总表](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/payload.html)为基线；[开放论坛](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/content/forum/open_forum.html)和[音视频成员事件](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/role/audio_or_live_channel_member.html)另由独立页面与 SDK 核对。
 - `GROUP_JOIN_REQUEST` 的 1<<24/1<<25 标注存在文档版本差异，目前保留既有处理方式；默认群成员事件配置会另外启用 1<<24。
-- 不替换 AstrBot 已有普通消息 handler，不迁移其持久会话格式。频道私信主动发送请明确使用 `guild.dm_send(dm_guild_id, ...)`；`qq.send_rich(...)`（来自 `svc.for_event(event)`）可从当前事件识别频道/私信，避免误走 QQ 群/C2C。
+- 频道私信主动发送使用 `await guild.dm_send(binding, dm_guild_id, content)`；从原生频道消息或私信回复时，`await root.send_rich(binding, content=...)` 使用事件的原目标。
 
 ## 调用示例
 
+下例中的 `root`、`group`、`c2c` 和 `guild` 分别是 `qq-office`、`qq-group`、`qq-c2c` 和 `qq-guild` 的服务句柄，获取方式见[接入说明](../README.md#获取服务)。主动调用用 `await root.bind_instance(platform_id)` 取得 `binding`；回复原生消息则用 `event.get_extra("qqoffice_source")`。
+
 ```python
-async def list_group_members(qq, group_openid):
+async def list_group_members(group, binding, group_openid):
     cursor = ""
     while True:
-        page = await qq.group.members(group_openid, cursor=cursor)
+        page = await group.members(binding, group_openid, cursor=cursor)
         for member in page["members"]:
             yield member
         cursor = page.get("next_cursor", "")
@@ -137,54 +138,66 @@ async def list_group_members(qq, group_openid):
             break
 
 
-async def remove_and_report(qq, group_openid, member_openids):
-    result = await qq.group.remove_members(group_openid, member_openids)
-    return result["remove_members_result"]
-
-
-async def stream_reply(qq, user_openid, request_msg_id, first_text, remaining_text):
-    first = await qq.c2c.stream_send(user_openid, first_text, msg_id=request_msg_id)
-    return await qq.c2c.stream_send(
-        user_openid, remaining_text, msg_id=request_msg_id,
+async def stream_reply(c2c, binding, user_openid, request_msg_id, first_text, rest):
+    first = await c2c.stream_send(binding, user_openid, first_text, msg_id=request_msg_id)
+    return await c2c.stream_send(
+        binding, user_openid, rest, msg_id=request_msg_id,
         stream_msg_id=first["id"], index=1, input_state=10,
     )
-
-
-async def reply_in_guild_dm(qq, dm_guild_id, message_id, content):
-    return await qq.guild.dm_send(dm_guild_id, content, msg_id=message_id)
 ```
 
-示例中的 `qq = service.instance(id)` 或 `qq = service.for_event(event)` 需先绑定；
-根服务 `service` 只提供构建器、全局订阅、实例查询与状态，不直接调用接口。
+`await root.capabilities()` 返回功能与命名方法列表；`await root.get_status()` 返回各实例的本地状态快照，不联网，也不包含配置或令牌。`await root.invoke(binding, "group.info", [openid])` 与 `await group.info(binding, openid)` 使用同一实现。通用 QQ 端点使用 `await root.call(binding, "GET", "/v2/groups/{id}/info", {"path_params": {"id": openid}})`。
 
-## 服务门面（SDK v2）
+## 订阅扩展事件
 
-其他插件通过原生注册表发现本插件并取得公开服务门面：
+消费方先在自己的 `service_protocol.py` 中声明回调：
 
 ```python
-meta = context.get_registered_star("astrbot_plugin_qqoffice_expand")
-if meta and meta.activated and meta.star_cls is not None \
-        and callable(getattr(meta.star_cls, "get_service", None)):
-    service = meta.star_cls.get_service(api_version=2)   # 不兼容时抛 unsupported_version
-    status = service.get_status()   # 同步本地快照：无网络、不 refresh 路由
+from typing import Protocol
+from astrbot.api.star import service_contract
+
+
+@service_contract("qq-notices")
+class Notices(Protocol):
+    """接收此插件订阅的 QQ 事件。"""
+
+    async def on_event(self, event: dict) -> None:
+        """处理包含 type、raw 和 source 的事件。"""
+        ...
 ```
 
-- `get_status()`：`{api_version, instance_id, state, ready, reason, instances}`；
-  `state` 为 initializing/ready/unavailable/closing/closed，根服务就绪与
-  平台连接就绪分开（`instances` 快照只含安全字段，无 token/secret/config）。
-- `capabilities()`：`{api_version: 2, features: [qq.instance, qq.events,
-  qq.rich_message, qq.group, qq.c2c, qq.guild, qq.manage]}`，实现支持 ≠
-  账号已获平台权限。
-- `await wait_ready(timeout)`：成功返回状态快照，超时抛 `TimeoutError`，
-  closing/closed 抛 `code="service_closed"` 的 RuntimeError。
-- 委托入口：`instance(id)`、`for_event(event)`、`on(event_type, handler)`、
-  `on_any(handler)`、`md/reference/md_image`、`ref_from_event(event)`；
-  业务调用一律经绑定视图，门面不透传任意属性，无根级 send_rich/group。
-- 生命周期：插件 terminate 开始即拒绝新业务（closing），清理后永久 closed；
-  重载后新服务 `instance_id` 不同。旧入口 `star_cls.ready/status()/wait_ready()`
-  （布尔）保留兼容。
+在消费方的 `main.py` 中发布回调服务，在绑定就绪后登记订阅。提供方重载时，AstrBot 会重新注入服务并再次调用就绪钩子。
+
+```python
+from astrbot.api.star import ServiceRequirement, Star, requires_services
+from .service_protocol import Notices
+
+
+@requires_services([ServiceRequirement("office", "piexian/astrbot_plugin_qqoffice_expand", "qq-office")])
+class Listener(Notices):
+    def __init__(self, plugin_id):
+        self.plugin_id = plugin_id
+
+    async def on_services_ready(self):
+        await self.office.subscribe(self.plugin_id, "qq-notices", "GROUP_MEMBER_ADD")
+
+    async def on_event(self, event: dict) -> None:
+        if event["group_openid"]:
+            await self.office.send_rich(event["source"], content="欢迎加入群聊")
+
+
+class Welcome(Star):
+    async def initialize(self):
+        listener = Listener(self.plugin_id)
+        self.context.service.provide((Notices, listener))
+        self.context.service.attach(listener)
+```
+
+`subscribe()` 返回订阅 ID；可以用 `await root.unsubscribe(subscription_id)` 提前取消。消费插件卸载时，扩展回收它登记的订阅和输入状态任务。
 
 ## 验证
+
+[运行时契约](../service_protocol.py)和 [`contract/`](../contract/) 中的类型存根应保持相同的方法签名和说明。修改契约后运行 `python tools/sync_service_stubs.py` 更新存根，CI 用 `--check` 核对。
 
 在安装了 AstrBot 和 `qq-botpy` 的 Python 3.12 环境中，从插件根目录逐个运行测试脚本。涉及 HTTP 的测试使用本机回环服务或内存中的响应，不需要机器人凭据。
 

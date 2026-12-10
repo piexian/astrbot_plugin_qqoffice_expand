@@ -9,7 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from botpy.http import Route
 
-from http_success_response_test import LoopbackHTTP
+from loopback_http import LoopbackHTTP
 from main_assembly_test import C, NS, adapter, service
 
 
@@ -32,7 +32,7 @@ class UserInfoTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(http.close)
         inst.client.http = inst.client.api._http = http
         self.manager._inst_map[pid] = {"inst": inst}
-        return self.svc.get_service().instance(pid), http
+        return self.svc._instance(pid), http
 
     async def respond(self, request):
         self.received.append((request.method, request.path, dict(request.query), await request.read(),

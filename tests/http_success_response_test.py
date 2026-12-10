@@ -6,37 +6,21 @@ import unittest
 from collections import Counter
 from contextlib import nullcontext
 from contextvars import ContextVar
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
-from aiohttp import ClientSession, web
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from botpy import http as sdk
-from yarl import URL
 
 from api_contract_test import RecordingSvc, view_for
 from api.group import GroupAPI
 from core.errors import QQOfficeAPIError, QQOfficeGatewayError
 from http_capture_test import generation
+from loopback_http import LoopbackHTTP
 
 
 JSON = "application/json"
 CHARSET = "application/json; charset=utf-8"
-
-
-class LoopbackHTTP(sdk.BotHttp):
-    def __init__(self, server, *, app_id="local", token="local", is_sandbox=False):
-        super().__init__(timeout=3, is_sandbox=is_sandbox)
-        self._session = ClientSession()
-        self._token = SimpleNamespace(app_id=app_id, check_token=AsyncMock(), get_string=lambda: token)
-        self.urls = []
-        send = self._session.request
-
-        def send_to_loopback(method, url, **kwargs):
-            self.urls.append(str(url))
-            return send(method, server.make_url(URL(url).relative()), **kwargs)
-
-        self._session.request = send_to_loopback
 
 
 class SuccessResponseTests(unittest.IsolatedAsyncioTestCase):

@@ -5,27 +5,10 @@ C2C 与群在被动窗口/输入状态/上传端点等维度行为均不同，�
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 from .media import MediaAPI
 
-__all__ = ["C2CAPI", "InputNotifyHandle"]
-
-_INPUT_KEEPALIVE_INTERVAL = 50.0  # input_second 上限 60s，每 50s 续一次
-
-
-class InputNotifyHandle:
-    """「输入中」状态的 keepalive 句柄；用完必须 cancel()。"""
-
-    def __init__(self, task: asyncio.Task):
-        self._task = task
-
-    def cancel(self) -> None:
-        if self._task and not self._task.done():
-            self._task.cancel()
-
-    def done(self) -> bool:
-        return self._task is None or self._task.done()
+__all__ = ["C2CAPI"]
 
 
 class C2CAPI(MediaAPI):
@@ -97,41 +80,18 @@ class C2CAPI(MediaAPI):
         return await self._client.upload_media("c2c", openid, source, file_type, srv_send_msg)
 
     async def input_notify(self, openid: str, *, seconds: int = 60, input_type: int = 1,
-                           msg_id: str | None = None, keepalive: bool = False,
-                           extra: dict | None = None) -> dict | InputNotifyHandle:
-        """发送「输入中」状态（msg_type=6，input_second ≤60）。
-
-        keepalive=True 时每 50s 自动续发，返回可 cancel 的句柄；
-        False 时只发一次，返回原始响应。
-        """
+                           msg_id: str | None = None, extra: dict | None = None) -> dict:
+        """发送一次「输入中」状态（msg_type=6，最长 60 秒）。"""
         body: dict[str, Any] = {
             "msg_type": 6,
             "input_notify": {"input_type": input_type, "input_second": min(60, int(seconds))},
         }
         body.update(extra or {})
-
-        async def _once() -> dict:
-            return await self._client.call(
-                "POST", "/v2/users/{user_openid}/messages",
-                path_params={"user_openid": openid}, json=dict(body),
-                scene="c2c", target_openid=openid, msg_id=msg_id,
-            )
-
-        if not keepalive:
-            return await _once()
-
-        async def _loop():
-            while True:
-                try:
-                    await _once()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # 续发失败不打断循环，下个周期重试
-                    pass
-                await asyncio.sleep(_INPUT_KEEPALIVE_INTERVAL)
-
-        return InputNotifyHandle(asyncio.create_task(_loop()))
+        return await self._client.call(
+            "POST", "/v2/users/{user_openid}/messages",
+            path_params={"user_openid": openid}, json=body,
+            scene="c2c", target_openid=openid, msg_id=msg_id,
+        )
 
     async def wakeup(self, openid: str, content: str, *, extra: dict | None = None) -> dict:
         """互动召回消息（is_wakeup=true）：30 天 4 周期各 1 条；

@@ -21,7 +21,6 @@ from api.group import GroupAPI
 from api.c2c import C2CAPI
 from api.manage import ManageAPI
 from core.routing import PassiveWindows
-from core.ready import ReadySignal, wait_for_star
 
 ok = 0
 def t(name, cond, detail=None):
@@ -326,44 +325,5 @@ t("domain default", resolve_domain() == "api.sgroup.qq.com")
 t("domain new", resolve_domain(prefer_new_domain=True) == "api.bot.qq.com")
 t("domain sandbox", resolve_domain(sandbox=True) == "sandbox.api.sgroup.qq.com")
 
-# ---------- ready ----------
-
-rs = ReadySignal()
-t("ready initial", rs.is_ready is False)
-
-async def ready_test():
-    t("ready wait timeout", await rs.wait(0.05) is False)
-    rs.set()
-    t("ready wait ok", await rs.wait(0.05) is True)
-    t("ready flag", rs.is_ready is True)
-asyncio.run(ready_test())
-
-class _Meta:
-    def __init__(self, activated=True, cls=None):
-        self.activated = activated
-        self.star_cls = cls
-
-class _Svc:
-    def __init__(self, ready):
-        self._r = ready
-    @property
-    def ready(self):
-        return self._r
-
-async def star_wait_test():
-    t("wait none", await wait_for_star(lambda: None, timeout=0.1, interval=0.02) is None)
-    svc = _Svc(False)
-    meta = _Meta(True, svc)
-    async def flip():
-        await asyncio.sleep(0.05)
-        svc._r = True
-    task = asyncio.create_task(flip())
-    t("wait flips ready", await wait_for_star(lambda: meta, timeout=2, interval=0.02) is svc)
-    await task
-    t("wait inactive", await wait_for_star(lambda: _Meta(False, _Svc(True)), timeout=0.1, interval=0.02) is None)
-    def boom():
-        raise RuntimeError("x")
-    t("wait boom", await wait_for_star(boom, timeout=0.1, interval=0.02) is None)
-asyncio.run(star_wait_test())
 
 print(f"\nALL {ok} CHECKS PASSED")

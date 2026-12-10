@@ -189,6 +189,7 @@ class QQOfficeEvent:
     received_at: float = field(default_factory=time.time)
     obj: Any = None               # 原始 botpy 包装对象
     source: EventSource | None = None   # 不可变来源（挂载时绑定，不可变）
+    _binding: dict | None = field(default=None, repr=False)
 
     @property
     def is_interaction(self) -> bool:
@@ -639,7 +640,7 @@ class AdapterPatcher:
     """由 RouteCore 差异驱动的实例挂载器：intents 注入 / parser 补丁 / on_xxx。"""
 
     def __init__(self, routes: RouteCore, bus: EventBus, config: dict | None = None,
-                 logger=None):
+                 logger=None, *, native_source: Callable | None = None):
         self.routes = routes
         self.bus = bus
         self.config = dict(config or {})
@@ -651,6 +652,8 @@ class AdapterPatcher:
         self._interaction_state_cls = None
         self._hooks_installed = False
         self._inbound_recorder: Callable[[Any, Any], None] | None = None
+        self._native_source = native_source
+        self._event_classes: list[type] = []
         self._states_by_id: dict[int, Any] = {}   # id(state) -> state（恢复补丁用）
         self._stopping = False
         # 构造期注入的逐 client 记录：id(client) -> {"client", "adapter", "owned", "denied"}
@@ -696,6 +699,13 @@ class AdapterPatcher:
                     {"owner": self, "previous": orig_init, "installed": _patched_init})
             cls.__init__ = _patched_init
             self._hooks_installed = True
+        if self._native_source is not None:
+            from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_adapter import (
+                QQOfficialWebhookPlatformAdapter,
+            )
+
+            self._install_event_hook(qoa.QQOfficialPlatformAdapter)
+            self._install_event_hook(QQOfficialWebhookPlatformAdapter)
         ws_cls = getattr(qoa, "ManagedBotWebSocket", None)
         if ws_cls is not None and self._may_install_hook(ws_cls, self._ONCLOSED_MARK):
             orig_on_closed = ws_cls.on_closed
@@ -713,6 +723,30 @@ class AdapterPatcher:
             ws_cls.on_closed = _patched_on_closed
             self._hooks_installed = True
 
+    def _install_event_hook(self, cls: type) -> None:
+        """在 QQ 适配器创建原生事件后、宿主提交队列前标记来源。"""
+        if not self._may_install_hook(cls, self._EVENT_MARK):
+            return
+        previous = cls.create_event
+
+        def create_event(adapter, *args, **kwargs):
+            event = previous(adapter, *args, **kwargs)
+            if not self._stopping:
+                try:
+                    binding = self._native_source(adapter, event)
+                except QQOfficeRoutingError as exc:
+                    self._log("debug", f"原生事件来源已失效: {exc}")
+                    binding = None
+                except Exception as exc:
+                    self._log("error", f"原生事件来源签发失败: {exc!r}")
+                    binding = None
+                event.set_extra("qqoffice_source", binding)
+            return event
+
+        setattr(cls, self._EVENT_MARK, {"owner": self, "previous": previous, "installed": create_event})
+        cls.create_event = create_event
+        self._event_classes.append(cls)
+
     def _may_install_hook(self, cls: Any, mark: str) -> bool:
         """判断本 patcher 能否在 cls 上安装 hook（不覆盖活跃的他方所有权）。"""
         meta = getattr(cls, mark, None)
@@ -725,14 +759,16 @@ class AdapterPatcher:
         return bool(getattr(owner, "_stopping", True))
 
     def uninstall_adapter_hooks(self) -> None:
+        self._stopping = True
+        for event_cls in self._event_classes:
+            self._teardown_hook(event_cls, self._EVENT_MARK, "create_event")
+        self._event_classes.clear()
         try:
             from astrbot.core.platform.sources.qqofficial import (
                 qqofficial_platform_adapter as qoa,
             )
-        except Exception:
+        except ImportError:
             return
-        # 先停用：第三方闭包若仍持有本 wrapper，调用时透传本体原行为。
-        self._stopping = True
         cls = getattr(qoa, "QQOfficialPlatformAdapter", None)
         self._teardown_hook(cls, self._CTOR_MARK, "__init__")
         ws_cls = getattr(qoa, "ManagedBotWebSocket", None)
@@ -764,6 +800,7 @@ class AdapterPatcher:
 
     _CTOR_MARK = "_qqoffice_orig_init"
     _ONCLOSED_MARK = "_qqoffice_orig_on_closed"
+    _EVENT_MARK = "_qqoffice_orig_create_event"
 
     # -- 差异应用 --
 
@@ -1280,20 +1317,16 @@ class AdapterPatcher:
             ev.source = source
             if spec.scene in ("group", "c2c", "guild", "dm") and ev.scene is None:
                 ev.scene = spec.scene
-            # O(1) 本体来源核验先行：本体索引已无此实例或已换对象（删除/
-            # 重载尚未巡检）时，不入库、不投递。
             try:
-                entry = self.routes.index.entry(route.platform_id)
-            except Exception:
-                entry = None
-            current_inst = entry.get("inst") if isinstance(entry, dict) else None
-            if current_inst is not route.inst:
+                if self.routes.ensure_current_route(route.platform_id) is not route:
+                    return
+            except QQOfficeRoutingError:
                 return
             if inbound is not None:
                 try:
                     inbound(ev, route)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    self._log("error", f"扩展事件 {ev.type} 的来源记录失败: {exc!r}")
             await bus.emit(ev)
 
         return _handler

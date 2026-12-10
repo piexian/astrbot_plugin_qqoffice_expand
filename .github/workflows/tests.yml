@@ -1,0 +1,78 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Offline Tests (Python 3.12, AstrBot 4.30.4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # tests/*_test.py 是自带断言输出的离线自测脚本，共用进程会互相污染类级注册表，
+      # 因此逐个脚本独立进程运行，与仓库自身的执行方式一致。
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install "astrbot==4.30.4" qq-botpy
+
+      - name: 逐个运行离线自测脚本
+        run: |
+          set -euo pipefail
+          for f in tests/*_test.py; do
+            echo "== ${f}"
+            python -B "${f}"
+          done
+
+      - name: 校验五个服务的类型存根
+        run: python tools/sync_service_stubs.py --check
+
+      - name: 校验 Python 语法
+        run: python -m compileall -q .
+
+      - name: 校验 metadata.yaml 与 _conf_schema.json
+        run: |
+          python - <<'PY'
+          import json
+
+          import yaml
+
+          meta = yaml.safe_load(open("metadata.yaml", encoding="utf-8"))
+          assert isinstance(meta, dict), "metadata.yaml 应为映射"
+          for field in ("name", "desc", "version", "astrbot_version", "author"):
+              assert isinstance(meta.get(field), str), f"metadata.yaml 缺少字符串字段 {field}"
+
+          schema = json.load(open("_conf_schema.json", encoding="utf-8"))
+          assert isinstance(schema, dict) and schema, "_conf_schema.json 不能为空"
+          print("metadata.yaml 与 _conf_schema.json OK")
+          PY

@@ -1,9 +1,4 @@
-"""命名方法注册表：表驱动，新接口 = 加一行表项。
-
-api/ 各场景模块实例化后，其公开方法自动以 "group.recall" 这样的全名注册进
-Registry；供 svc.invoke("group.recall", ...) 泛化调用与 qqoffice_status
-诊断列出能力清单。
-"""
+"""记录群、单聊、频道和管理方法的名称，供原生服务和诊断命令查询。"""
 
 from __future__ import annotations
 
