@@ -1,18 +1,14 @@
 # -*- coding: utf-8 -*-
 """N 实例完整流程行为测试（设计第 10 节验收矩阵的离线部分）。
 
-真实组件：botpy ConnectionState parser 时序（sys.modules 桩模块承载真实
-botpy.connection 时用真实 botpy）、AstrBot 适配器契约（sys.modules 桩）。
-模拟组件：botpy HTTP（内存桩，记录请求并按身份校验）。
-全部在 bwrap 禁网沙箱运行；不加载用户配置、不连真实 QQ。
+适配器构造与卸载挂钩使用真实 AstrBot 模块；用内存路由和 HTTP 记录控制并发时序。
 """
 import asyncio
 import sys
 import types
-from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
+from host_fixture import ROOT
 sys.path.insert(0, str(ROOT))
 
 from core.events import AdapterPatcher, EventBus  # noqa: E402
@@ -358,23 +354,6 @@ async def test_mid_call_changes():
 # ---------------- 5. 权限拒绝实例隔离 ----------------
 
 async def test_denied_isolation():
-    sys.path.insert(0, str(ROOT))
-    for name in ("astrbot", "astrbot.core", "astrbot.core.platform",
-                 "astrbot.core.platform.sources",
-                 "astrbot.core.platform.sources.qqofficial"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    qoa = types.ModuleType("astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter")
-
-    class FakeWS:
-        def __init__(self, session=None, client=None):
-            self._session = session
-            self._client = client
-
-        async def on_closed(self, code, msg):
-            pass
-    qoa.QQOfficialPlatformAdapter = type("AD", (), {})
-    qoa.ManagedBotWebSocket = FakeWS
-    sys.modules[qoa.__name__] = qoa
 
     manager = Manager()
     add_instance(manager, "a", "APP1")
@@ -384,8 +363,8 @@ async def test_denied_isolation():
     svc.patcher.refresh()
 
     route_a = svc.routes.route_of("a")
-    ws_a = FakeWS(session={"intent": route_a.client.intents, "session_id": "S"},
-                  client=route_a.client)
+    ws_a = types.SimpleNamespace(_session={"intent": route_a.client.intents, "session_id": "S"},
+                                 _client=route_a.client)
     svc.patcher._heal_intents_reject(ws_a, 4014, "disallowed")
     patch_a = svc.patcher._patches[svc.patcher._by_platform["a"]]
     patch_b = svc.patcher._patches[svc.patcher._by_platform["b"]]

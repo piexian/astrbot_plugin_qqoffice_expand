@@ -1,56 +1,27 @@
 # -*- coding: utf-8 -*-
-"""真实 Main/BoundView/EventBus 装配的行为回归（审查 probe 的仓库版）。
-
-与 integration_test.py 的 Svc 桩不同：这里直接实例化 main.Main（仅 AstrBot
-注册依赖为桩），确保装配接线与生产一致。botpy Client/ConnectionState 为
-真实组件，HTTP 为内存桩。
-"""
+"""用真实 AstrBot Context、Main 和 botpy parser 验证装配，内存 HTTP 用于控制请求时序。"""
 import asyncio
 import importlib
 import inspect
 import sys
-import types
+import unittest
 from contextlib import asynccontextmanager
+from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from botpy.client import Client
 from botpy.connection import ConnectionState
 
-ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from host_fixture import ROOT, initialize_main, make_context
 
-NS = types.SimpleNamespace
-
-# —— AstrBot 注册依赖桩（真实 main.py 只需要这些）——
-_api = types.ModuleType("astrbot.api")
-_api.AstrBotConfig = dict
-_api.logger = NS(**{k: (lambda *a, **kw: None) for k in ("info", "warning", "error", "debug")})
-_event = types.ModuleType("astrbot.api.event")
-_event.AstrMessageEvent = object
-_event.filter = NS(
-    command=lambda *a, **kw: (lambda fn: fn),
-    on_platform_loaded=lambda *a, **kw: (lambda fn: fn),
+from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import (
+    ManagedBotWebSocket, QQOfficialPlatformAdapter,
 )
-_star = types.ModuleType("astrbot.api.star")
 
-
-class _Star:
-    def __init__(self, context, config=None):
-        self.context = context
-
-
-_star.Star, _star.Context = _Star, object
-_star.StarTools = NS(get_data_dir=lambda *a: None)
-sys.modules.update({
-    "astrbot": types.ModuleType("astrbot"), "astrbot.api": _api,
-    "astrbot.api.event": _event, "astrbot.api.star": _star,
-})
-_package = types.ModuleType("qqoffice_main_test")
-_package.__path__ = [str(ROOT)]
-sys.modules["qqoffice_main_test"] = _package
-M = importlib.import_module("qqoffice_main_test.main")
-R = importlib.import_module("qqoffice_main_test.core.routing")
-C = importlib.import_module("qqoffice_main_test.core.client")
+sys.path[:0] = [str(ROOT.parent), str(ROOT)]
+M = importlib.import_module(f"{ROOT.name}.main")
+R = importlib.import_module(f"{ROOT.name}.core.routing")
+C = importlib.import_module(f"{ROOT.name}.core.client")
 
 ok = 0
 def t(name, cond, detail=None):
@@ -99,11 +70,12 @@ async def service(initial=True, **config):
     inst = adapter() if initial else None
     if inst:
         manager._inst_map["A"] = {"inst": inst}
-    svc = M.Main(NS(platform_manager=manager), {"retry_max": 0, **config})
-    await svc.initialize()
+    svc = M.Main(make_context(manager), {"ref_ttl_days": 0, "retry_max": 0, **config})
+    owner = await initialize_main(svc)
     try:
         yield svc, manager, inst
     finally:
+        svc.context.service._remove(owner)
         await svc.terminate()
         tasks = list(svc.event_bus._tasks)
         for task in tasks:
@@ -112,17 +84,26 @@ async def service(initial=True, **config):
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def native_view(svc, inst, event):
+    return svc._view_for(svc._native_source(inst, event))
+
+
+def extension_view(svc, event):
+    route = svc.routes.ensure_current_route(event.source.platform_id)
+    return svc._view_for(svc._for_event(event, route))
+
+
 async def test_bindings():
     async with service(False) as (svc, pm, _):
         try:
-            svc.instance("A")
+            svc._instance("A")
             raised = False
         except Exception:
             raised = True   # 平台不可用时创建即拒绝，视图永远不会改绑身份
         t("实例不存在时创建视图即拒绝（不改绑身份）", raised)
     async with service() as (svc, pm, inst):
         # 创建时固定身份（bot-A）：跟随同身份重载
-        view = svc.instance("A")
+        view = svc._instance("A")
         reloaded = adapter(appid="bot-A")
         pm._inst_map["A"] = {"inst": reloaded}
         await view.manage.me()
@@ -137,7 +118,7 @@ async def test_bindings():
             rejected = True
         t("同 ID 改绑 AppID 后旧视图拒绝", rejected and not second.client.http.calls)
         # 重新绑定到 two（新视图），验证 guild.channels / 复合 helper / 继承 MediaAPI
-        view = svc.instance("A")
+        view = svc._instance("A")
         await view.invoke("guild.channels", "guild")
         await view.invoke("group.mute_member", "G", "M", "2026-09-06T00:00:00Z")
         t("invoke 覆盖 guild/复合 group/继承方法", True)
@@ -145,7 +126,7 @@ async def test_bindings():
         event = NS(get_platform_id=lambda: "A", bot=current.client,
                    platform=NS(name="qq_official"),
                    message_obj=NS(group_id="G", message_id="M", raw_message={}))
-        await svc.for_event(event).send_rich(content="reply")
+        await native_view(svc, current.inst, event).send_rich(content="reply")
         t("for_event 视图 send_rich 自动携带事件目标",
           current.client.http.calls[-1][1] == "/v2/groups/G/messages"
           and current.client.http.calls[-1][2]["json"]["msg_id"] == "M")
@@ -153,12 +134,12 @@ async def test_bindings():
 
 async def test_requests():
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         await view.group.info("G")
         quota = svc.states.get(view.robot_key).rate.proactive
         t("GET 不消耗主动消息配额", not quota._rel_day, dict(quota._rel_day))
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         next_inst = adapter(identity="new-generation")
 
         def swap(route, kw):
@@ -176,7 +157,7 @@ async def test_requests():
           and error == "StaleSourceEvent",
           {"error": error, "old": [x[1] for x in inst.client.http.calls]})
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         state = svc.states.get(view.robot_key)
 
         async def stop_before_send(*a, **kw):
@@ -189,7 +170,7 @@ async def test_requests():
         count = state.windows._records[("group", "G", "M")].count
         t("发送前失败释放被动预留", count == 0, count)
     async with service(retry_max=1) as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         inst.client.http.response = None
         with patch.object(C.asyncio, "sleep", AsyncMock()):
             try:
@@ -214,14 +195,14 @@ async def test_events():
           [str(x) for x in results if isinstance(x, Exception)])
     async with service() as (svc, pm, inst):
         received = []
-        svc.on("GROUP_ADD_ROBOT", received.append)
+        svc.event_bus.on("GROUP_ADD_ROBOT", received.append)
         handler = inst.client.on_group_add_robot
         pm._inst_map.clear()
         await handler({"id": "E", "group_openid": "G"})
         await asyncio.gather(*list(svc.event_bus._tasks), return_exceptions=True)
         t("本体删除实例后旧 handler 不投递", not received, len(received))
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         view.on("MESSAGE_CREATE", lambda ev: None)
         svc.refresh()
         t("实例作用域订阅补 intents 位", bool(inst.client.intents & (1 << 9)),
@@ -239,7 +220,7 @@ async def test_events():
 
 async def test_cleanup():
     async with service() as (svc, pm, inst):
-        state = svc.states.get(svc.instance("A").robot_key)
+        state = svc.states.get(svc._instance("A").robot_key)
         with patch.object(R.time, "monotonic", return_value=0):
             state.acks.try_reserve("I")
         with patch.object(R.time, "monotonic", return_value=10000):
@@ -261,7 +242,7 @@ async def test_cleanup():
         async def slow(ev):
             started.set()
             await asyncio.Event().wait()
-        svc.on("GROUP_ADD_ROBOT", slow)
+        svc.event_bus.on("GROUP_ADD_ROBOT", slow)
         await inst.client.on_group_add_robot({"id": "E", "group_openid": "G"})
         await started.wait()
         tasks = list(svc.event_bus._tasks)
@@ -282,7 +263,7 @@ async def test_cleanup():
 async def test_edge_semantics():
     # —— 身份创建时固定（审查二轮 #1）——
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         other = adapter(appid="different")
         pm._inst_map["A"] = {"inst": other}
         try:
@@ -294,7 +275,7 @@ async def test_edge_semantics():
           rejected and not other.client.http.calls)
     # —— 卸载后旧视图失效（#2）——
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         await view.manage.me()
         before = len(inst.client.http.calls)
         await svc.terminate()
@@ -311,7 +292,7 @@ async def test_edge_semantics():
             payload_id="E", raw={"id": "M", "group_openid": "G"},
             scene="group", group_openid="G", message_id="M",
             source=svc.routes.source_of(svc.routes.ensure_current_route("A")))
-        await svc.for_event(ev).send_rich(content="reply")
+        await extension_view(svc, ev).send_rich(content="reply")
         _, path, kw = inst.client.http.calls[-1]
         t("扩展事件视图 send_rich 自动携带 msg_id（普通消息不伪造 event_id）",
           path.endswith("/G/messages") and kw["json"].get("msg_id") == "M"
@@ -322,7 +303,7 @@ async def test_edge_semantics():
             raw={"id": "E2", "group_openid": "G"},
             scene="group", group_openid="G",
             source=svc.routes.source_of(svc.routes.ensure_current_route("A")))
-        await svc.for_event(ev_ok).send_rich(content="welcome")
+        await extension_view(svc, ev_ok).send_rich(content="welcome")
         kw2 = inst.client.http.calls[-1][2]["json"]
         t("允许集合事件自动 event_id 走 EVENT_ID_SCOPES 校验",
           kw2.get("event_id") == "E2" and "msg_id" not in kw2, kw2)
@@ -334,7 +315,7 @@ async def test_edge_semantics():
             source=svc.routes.source_of(svc.routes.ensure_current_route("A")))
         state_a = svc.states.get(svc.routes.route_of("A").robot_key)
         before_quota = len(state_a.rate.proactive._robot)
-        await svc.for_event(ev_mem).send_rich(content="hi")
+        await extension_view(svc, ev_mem).send_rich(content="hi")
         kw3 = inst.client.http.calls[-1][2]["json"]
         t("非允许事件不带 event_id 且消耗主动配额",
           "event_id" not in kw3 and len(state_a.rate.proactive._robot) == before_quota + 1,
@@ -345,7 +326,7 @@ async def test_edge_semantics():
             raw={"id": "E4", "guild_id": "DM", "channel_id": "C"},
             scene="guild", guild_id="DM", channel_id="C", message_id="MC",
             source=svc.routes.source_of(svc.routes.ensure_current_route("A")))
-        await svc.for_event(ev_g).send_rich(content="频道回复")
+        await extension_view(svc, ev_g).send_rich(content="频道回复")
         path4 = inst.client.http.calls[-1][1]
         kw4 = inst.client.http.calls[-1][2]["json"]
         t("频道扩展事件保留 message_id 作 msg_id",
@@ -355,8 +336,8 @@ async def test_edge_semantics():
 async def test_dispatch_outcomes():
     # 被动回复自动生成 msg_seq
     async with service() as (svc, pm, inst):
-        await svc.instance("A").group.send("G", "reply", msg_id="M")
-        await svc.instance("A").group.send("G", "reply again", msg_id="M")
+        await svc._instance("A").group.send("G", "reply", msg_id="M")
+        await svc._instance("A").group.send("G", "reply again", msg_id="M")
         sequences = [call[2]["json"]["msg_seq"] for call in inst.client.http.calls]
         t("被动回复序号按消息递增", sequences[1] == sequences[0] + 1, sequences)
     # 不篡改共享 HTTP 方法
@@ -367,13 +348,13 @@ async def test_dispatch_outcomes():
             retained.append(
                 getattr(inst.client.http.request, "__func__", None) is HTTP.request)
         inst.client.http.on_request = observe_request
-        await svc.instance("A").group.send("G", "reply", msg_id="M")
+        await svc._instance("A").group.send("G", "reply", msg_id="M")
         t("不替换本体共享的 HTTP 方法", all(retained), retained)
     # 进入 SDK 后取消/未知异常保留消费
     for name, exception in (("cancel", asyncio.CancelledError()),
                             ("opaque", RuntimeError("after request started"))):
         async with service() as (svc, pm, inst):
-            view = svc.instance("A")
+            view = svc._instance("A")
 
             def abort(*a):
                 raise exception
@@ -391,7 +372,7 @@ async def test_dispatch_outcomes():
         inst.client.http.response = None
         with patch.object(C.asyncio, "sleep", AsyncMock()):
             try:
-                await svc.instance("A").manage.interaction_ack("I")
+                await svc._instance("A").manage.interaction_ack("I")
             except Exception:
                 pass
         t("未知结果 ACK 不重试", len(inst.client.http.calls) == 1, len(inst.client.http.calls))
@@ -433,7 +414,7 @@ async def test_dispatch_outcomes():
           len(inst.client.http.calls))
     # 新尝试重置前次拒绝：第二次未知结果保留
     async with service(retry_max=1) as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         state = svc.states.get(view.robot_key)
 
         def reject_then_unknown(*args):
@@ -452,7 +433,7 @@ async def test_dispatch_outcomes():
           (count, len(inst.client.http.calls)))
     # 明确拒绝 + 重试等待中禁用：退预留
     async with service(retry_max=1) as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         state = svc.states.get(view.robot_key)
 
         def rejected(*args):
@@ -487,16 +468,16 @@ async def test_dispatch_outcomes():
         native.check_session = AsyncMock()
         inst.client.api._http = inst.client.http = native
         try:
-            await svc.instance("A").group.send("G", "reply", msg_id="M")
+            await svc._instance("A").group.send("G", "reply", msg_id="M")
         except Exception:
             pass
         t("botpy 发送后连接重置不重放写操作", len(attempts) == 1, len(attempts))
     # 缓存命中在 await 后仍核验上下文
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         source = "data:image/png;base64,bG9jYWwtdGVzdC1pbWFnZQ=="
         await view.upload_media("group", "G", source)
-        media_module = importlib.import_module("qqoffice_main_test.core.media")
+        media_module = importlib.import_module(f"{ROOT.name}.core.media")
         up = media_module.to_uploadable(source)
         data = await up.load_bytes()
 
@@ -546,7 +527,7 @@ async def test_intent_ownership():
         other = adapter(pid="B")
         pm._inst_map["B"] = {"inst": other}
         svc.refresh()
-        svc.instance("A").on("MESSAGE_CREATE", lambda ev: None)
+        svc._instance("A").on("MESSAGE_CREATE", lambda ev: None)
         t("scoped 订阅只给来源实例补位",
           bool(inst.client.intents & (1 << 9)) and not (other.client.intents & (1 << 9)),
           {"A": inst.client.intents, "B": other.client.intents})
@@ -554,7 +535,7 @@ async def test_intent_ownership():
 
 async def test_bounded_cleanup():
     from collections import OrderedDict, deque
-    L = importlib.import_module("qqoffice_main_test.core.ratelimit")
+    L = importlib.import_module(f"{ROOT.name}.core.ratelimit")
 
     class Counted(OrderedDict):
         inspected = 0
@@ -615,7 +596,7 @@ async def test_bounded_cleanup():
             except (asyncio.CancelledError, Exception):
                 pass
             svc._coordinator = None
-        view = svc.instance("A")
+        view = svc._instance("A")
         state = svc.states.get(view.robot_key)
         state.rate.register_limit("bot.me", 1, 1.0)
         now = [0.0]
@@ -706,7 +687,7 @@ async def test_bounded_cleanup():
 async def test_ref_source_binding():
     """引用查询按事件来源核验（改绑后旧事件不读新机器人命名空间）。"""
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         # 旧机器人（bot-A）写入 G/M 引用
         svc.refstore.record_inbound(
             f"{view.robot_key.prefix()}|group", "G", "M",
@@ -721,19 +702,19 @@ async def test_ref_source_binding():
         stale_event = NS(get_platform_id=lambda: "A", bot=inst.client,
                          platform=NS(name="qq_official"),
                          message_obj=NS(group_id="G", message_id="M", raw_message={}))
-        t("过期原生事件引用查询返回 None（不读新机器人命名空间）",
-          svc.ref_from_event(stale_event) is None)
+        with unittest.TestCase().assertRaises(M.QQOfficeRoutingError):
+            native_view(svc, other, stale_event)
         fresh_event = NS(get_platform_id=lambda: "A", bot=other.client,
                          platform=NS(name="qq_official"),
                          message_obj=NS(group_id="G", message_id="M", raw_message={}))
         t("新事件按当前机器人命名空间取引用",
-          svc.ref_from_event(fresh_event) == "REF_NEW")
+          native_view(svc, other, fresh_event)._event_ref == "REF_NEW")
 
 
 async def test_native_reference_ingest():
-    """原生消息引用：ref_from_event 从本体 raw_data 入库并返回（正向）。"""
+    """签发原生消息来源时，从宿主保留的 raw_data 提取引用。"""
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         prefix = view.robot_key.prefix()
         for scene, raw, openid, msg_id in (
             ("group", {"id": "M", "group_openid": "G",
@@ -750,12 +731,12 @@ async def test_native_reference_ingest():
                                message_id=msg_id,
                                sender=NS(user_id=openid if scene == "c2c" else None),
                                raw_message=NS(raw_data=raw)))
-            ref = svc.ref_from_event(event)
+            ref = native_view(svc, inst, event)._event_ref
             t(f"原生 {scene} 消息引用从 raw_data 入库并返回",
               ref == f"REFIDX_{'G' if scene == 'group' else 'U'}", ref)
             t(f"原生 {scene} 已按机器人命名空间缓存",
               svc.refstore.get_inbound(f"{prefix}|{scene}", openid, msg_id) == ref)
-        # 过期来源不得把旧 raw_data 写入新机器人：改绑后未缓存事件返回 None
+        # 旧事件不得把原始引用写进新机器人的命名空间。
         other = adapter(appid="bot-B")
         pm._inst_map["A"] = {"inst": other}
         svc.refresh()
@@ -765,7 +746,8 @@ async def test_native_reference_ingest():
                                   raw_message=NS(raw_data={
                                       "id": "M3", "group_openid": "G",
                                       "message_scene": {"ext": ["msg_idx=REFIDX_X"]}})))
-        t("过期来源不入库不返回", svc.ref_from_event(stale) is None)
+        with unittest.TestCase().assertRaises(M.QQOfficeRoutingError):
+            native_view(svc, other, stale)
         t("新机器人命名空间无该记录",
           svc.refstore.get_inbound(
               f"{svc.routes.route_of('A').robot_key.prefix()}|group", "G", "M3")
@@ -788,30 +770,17 @@ async def test_ownership_and_hooks():
 
     # 卸载不覆盖后来第三方 __init__/on_closed wrapper；
     # 被第三方保留的本插件 wrapper 已停用（调用只透传本体行为）。
-    for name in ("astrbot", "astrbot.core", "astrbot.core.platform",
-                 "astrbot.core.platform.sources",
-                 "astrbot.core.platform.sources.qqofficial"):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    qoa = types.ModuleType(
-        "astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter")
-
-    class CoreAdapter:
-        def __init__(self):
-            self.__dict__.update(vars(adapter()))
-
-    class WS:
-        async def on_closed(self, code, msg):
-            self.called = True
-
-    qoa.QQOfficialPlatformAdapter = CoreAdapter
-    qoa.ManagedBotWebSocket = WS
-    sys.modules[qoa.__name__] = qoa
-    with patch.dict(sys.modules, {qoa.__name__: qoa}):
+    CoreAdapter, WS = QQOfficialPlatformAdapter, ManagedBotWebSocket
+    config = {"id": "A", "appid": "app-A", "secret": "fixture", "enable_group_c2c": True,
+              "enable_guild_direct_message": True}
+    args = (config, {}, asyncio.Queue())
+    base = CoreAdapter(*args).client.intents
+    with patch.object(CoreAdapter, "__init__", CoreAdapter.__init__), patch.object(WS, "on_closed", WS.on_closed):
         async with service(False) as (svc, pm, _):
             owned_init, owned_close = CoreAdapter.__init__, WS.on_closed
 
-            def third_init(inst):
-                owned_init(inst)
+            def third_init(inst, *args, **kwargs):
+                owned_init(inst, *args, **kwargs)
 
             async def third_close(ws, code, msg):
                 await owned_close(ws, code, msg)
@@ -820,14 +789,13 @@ async def test_ownership_and_hooks():
             await svc.terminate()
             t("卸载不覆盖第三方 hook 属性",
               CoreAdapter.__init__ is third_init and WS.on_closed is third_close)
-            after = CoreAdapter.__new__(CoreAdapter)
-            third_init(after)
+            after = CoreAdapter(*args)
             t("被第三方保留的本插件 ctor wrapper 已停用（不再注入）",
-              after.client.intents == 1 << 30, after.client.intents)
+              after.client.intents == base, after.client.intents)
 
     # scoped 订阅解绑后不再算需求；改绑新身份不继承旧订阅位
     async with service() as (svc, pm, inst):
-        view = svc.instance("A")
+        view = svc._instance("A")
         unsub = view.on("MESSAGE_CREATE", lambda ev: None)
         unsub()
         bits = svc.event_bus.scoped_intent_bits("A", view.robot_key.prefix())
@@ -840,27 +808,26 @@ async def test_ownership_and_hooks():
           not new.client.intents & (1 << 9), new.client.intents)
 
     # 第三方包裹 → 旧插件卸载 → 新插件加载：构造注入恢复且能正常卸载
-    with patch.dict(sys.modules, {qoa.__name__: qoa}):
-        svc1 = M.Main(NS(platform_manager=NS(_inst_map={})), {"retry_max": 0})
-        await svc1.initialize()
+    with patch.object(CoreAdapter, "__init__", CoreAdapter.__init__):
+        svc1 = M.Main(make_context(NS(_inst_map={})), {"retry_max": 0})
+        await initialize_main(svc1)
         svc1.patcher.install_adapter_hooks()
 
         owned_init2 = CoreAdapter.__init__
 
-        def third_init2(inst):
-            owned_init2(inst)
+        def third_init2(inst, *args, **kwargs):
+            owned_init2(inst, *args, **kwargs)
 
         CoreAdapter.__init__ = third_init2
         await svc1.terminate()   # 保留 third_init2，但清理自己的标记
         assert CoreAdapter.__init__ is third_init2
 
-        svc2 = M.Main(NS(platform_manager=NS(_inst_map={})), {"retry_max": 0})
-        await svc2.initialize()   # 新实例应能包裹 third_init2 并注入
+        svc2 = M.Main(make_context(NS(_inst_map={})), {"retry_max": 0})
+        await initialize_main(svc2)
         t("重载后新插件可穿过保留的第三方 wrapper 安装",
           CoreAdapter.__init__ is not third_init2
           and svc2.patcher._hooks_installed)
-        fresh = CoreAdapter.__new__(CoreAdapter)
-        CoreAdapter.__init__(fresh)
+        fresh = CoreAdapter(*args)
         t("重载后构造注入恢复（含 bit24）",
           bool(fresh.client.intents & (1 << 24)), fresh.client.intents)
         await svc2.terminate()
@@ -892,7 +859,7 @@ async def test_coordination_convergence():
     # 场景 1：挂载 A → 请求侧 A→B（未挂载）→ 本体 B→C → refresh：
     # 折叠为单条 replaced(A, C)，不挂载中间代次，无幽灵。
     async with service() as (svc, pm, first):
-        view = svc.instance("A")
+        view = svc._instance("A")
         middle = adapter(identity="middle")
         pm._inst_map["A"] = {"inst": middle}
         await view.manage.me()          # 请求侧先见 first→middle
@@ -910,7 +877,7 @@ async def test_coordination_convergence():
           len(svc.patcher._patches) == 1 and len(svc.patcher._states_by_id) == 1)
     # 场景 2：挂载 A → 请求侧 A→B → 本体删除 B → refresh：只恢复旧补丁。
     async with service() as (svc, pm, first):
-        view = svc.instance("A")
+        view = svc._instance("A")
         middle = adapter(identity="middle")
         pm._inst_map["A"] = {"inst": middle}
         await view.manage.me()
@@ -944,7 +911,7 @@ async def test_main_scale():
             random.shuffle(order)
             ok_calls = 0
             for pid, appid in order:
-                await svc.instance(pid).call("GET", "/users/@me")
+                await svc._instance(pid).call("GET", "/users/@me")
                 ok_calls += 1
             identity_ok = True
             for pid, appid in pids:

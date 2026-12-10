@@ -1,7 +1,6 @@
 # 多实例路由与状态管理设计
 
-设计基线：插件 `e18a23b`（实施前），AstrBot `2aec78272cb8` / `4.28.0-beta.1`，botpy `1.2.1`。
-本文描述的算法已实施；实施确定的行为细则见第 11 节，验证证据见第 12 节。
+插件 1.0.0 要求 AstrBot 4.30.4 或更高版本，复用宿主的 `qq-botpy 1.2.1`。下文的本体路由设计最初在 4.28.0-beta.1 上核对；插件间服务和来源绑定见第 4 节。
 
 ## 1. 目标与本体边界
 
@@ -47,34 +46,23 @@ patches[client_generation] -> ClientPatchRecord
 
 生产环境的新旧域名别名不能被当作两个机器人，导致配额被重复发放。域名和沙箱请求行为继续服从本体当前 HTTP 客户端。
 
-## 4. 新调用接口
+## 4. 原生服务与来源绑定
+
+插件在 `initialize()` 中批量提供 `qq-office`、`qq-group`、`qq-c2c`、`qq-guild` 和 `qq-manage`。AstrBot 在初始化成功后发布服务，卸载时撤销句柄。消费插件只传普通 JSON 数据，不持有 `BoundView`、botpy 对象或 Python 回调。
 
 ```python
-# 主动调用：明确配置实例 ID。
-qq = svc.instance("qq_sales")
-await qq.group.send(group_openid, "通知")
-await qq.invoke("manage.me")
-
-# 原生 AstrMessageEvent：自动使用本体平台 ID 与 event.bot。
-await svc.for_event(event).send_rich(content="收到")
-
-# 扩展事件：每个事件携带不可变的 source。
-async def on_interaction(ev):
-    qq = svc.for_event(ev)
-    # qq 已绑定来源；低层 call 不隐式补充消息回复参数。
-
-# 全实例订阅与单实例订阅语义明确。
-unsubscribe_all = svc.on("INTERACTION_CREATE", on_interaction)
-unsubscribe_one = svc.instance("qq_sales").on("INTERACTION_CREATE", on_interaction)
+provider = "piexian/astrbot_plugin_qqoffice_expand"
+root = await ctx.service.require(provider, "qq-office")
+group = await ctx.service.require(provider, "qq-group")
+binding = await root.bind_instance("qq_sales")
+await group.send(binding, group_openid, "通知")
 ```
 
-根服务只暴露实例查询、事件订阅、构建器和状态查询，不暴露无目标的 `call/group/c2c/guild/manage/send_rich`。即使当前只有一个实例，主动调用也明确选实例，后续添加机器人不会改变原调用含义。
+主动绑定保存平台配置 ID、AppID 和环境。每次调用都用本体的当前实例核验身份：同身份重载可以继续，改绑、禁用或删除后拒绝调用。
 
-`svc.instance(id)` 返回轻量视图，绑定配置 ID 与创建视图时的机器人身份，不持有固定 HTTP 连接。每次调用重新解析当前代次：同身份重载后可继续使用；ID 改绑另一 AppID、环境改变、ID 被删除时，旧视图明确失败，调用方重新获取视图。
+接收原生事件时，扩展在 WS 或 Webhook 适配器创建事件后、提交宿主队列前核验 `event.bot`，用 `event.set_extra("qqoffice_source", binding)` 标记来源。扩展事件在挂载层核验来源，在回调字典的 `source` 中提供引用。原消息的回复目标、窗口和 REFIDX 保存在提供方；事件引用被淘汰、提供方重载或适配器换代后不能继续使用。
 
-`svc.for_event(event)` 则绑定来源代次。旧事件不随重载自动切换到新 client；原生事件用 `event.bot is route.client` 核验，扩展事件用 `source.generation` 核验。若本体改变同一配置对象的 AppID，也必须核验来源身份。
-
-四个 API 命名空间接收绑定视图的路由客户端。能力目录只构建一次，保存方法描述及未绑定方法；`invoke` 在自己的命名空间上调用，避免为每个实例或每次刷新重新反射、注册所有方法。
+事件订阅登记消费方的插件 ID 和服务 ID。投递时按这两个 ID 获取当前回调服务；订阅指定实例时另外固定机器人身份。四个业务服务和按名调用都复用同一份方法目录和内部路由。
 
 ## 5. 请求路由算法
 
@@ -165,7 +153,7 @@ parser 挂载记录改为 `state -> event_name -> {original, wrapper}` 的字典
 
 恢复时只改回仍是自己 wrapper 的属性；其他插件已替换的属性保持原状。失效 wrapper 即使仍被第三方引用，也只透传原 parser，不再发出本插件事件。不能仅删除记录而把原包装器留在对象上。
 
-扩展 intent 按实例计算，来源于启用功能、该实例订阅和全局订阅。`on_any` 不申请全部频道权限。网关拒绝状态归属单个运行代次；降级仅移除本插件为该实例新增的位，保留本体与其他功能已存在的位。已 identify 的连接不由插件擅自重连；新位何时生效遵从本体现有重连/重载流程。
+扩展 intent 按实例计算，来源于启用功能、该实例订阅和全局订阅。未指定事件类型的订阅不申请全部频道权限。网关拒绝状态归属单个运行代次；降级仅移除本插件为该实例新增的位，保留本体与其他功能已存在的位。已 identify 的连接不由插件擅自重连；新位何时生效遵从本体现有重连/重载流程。
 
 ## 8. 状态隔离与高频路径优化
 
@@ -225,8 +213,8 @@ parser 挂载记录改为 `state -> event_name -> {original, wrapper}` 的字典
 
 - 环境判定按本体实际传输形态：WS 适配器构造 botClient 不传 is_sandbox，恒为 production；只有 Webhook helper 读取 config['is_sandbox']（qo_webhook_server.py）。身份的 appid 只取 inst.appid 实例属性，忽略可能已被面板修改但未重建客户端的 config 字段。
 - 客户端关闭识别同时检查 botpy is_closed 与 AstrBot WS 适配器 botClient 公开的 is_shutting_down（本体 shutdown 前置为 True）。
-- 插件在群和 C2C 的原生 parser 分发前记录消息来源，`for_event` 也从原消息绑定窗口。窗口从 QQ 消息时间起算；缺少原时间时使用本体收件时间或首次观察时间。旧视图保留原到期时间，清理后重读带时间的旧事件不会重新开窗。
-- 来源索引与计数在最后一次观察后一小时清理；发送不续期。实例按 `msg_id` 和实际目标查来源；同 ID 有多个匹配时须用 `for_event` 指明。发送前失败或 QQ 明确拒绝退回原预留，结果未知不退。
+- 插件在群和 C2C 的原生 parser 分发前记录消息来源，签发事件引用时也从原消息绑定窗口。窗口从 QQ 消息时间起算；缺少原时间时使用本体收件时间或首次观察时间。旧视图保留原到期时间，清理后重读带时间的旧事件不会重新开窗。
+- 来源索引与计数在最后一次观察后一小时清理；发送不续期。实例按 `msg_id` 和实际目标查来源；同 ID 有多个匹配时须传入对应的事件引用。发送前失败或 QQ 明确拒绝退回原预留，结果未知不退。
 - ACK 阶段语义：官方明确拒绝可重答；结果未知或进入 SDK 后取消按已应答处理（settle），不重答同一 id；发送前确定性失败回收预留。
 - intents 所有权按实际对象身份记录：构造期逐 client pending（owned/denied），挂载收编本 client；拒断剔位时同步还原本插件改写的 adapter.intents.value 位；类级 hook/parser 所有权用保存的安装引用做对象身份比较（functools.wraps 复制标签不可信），卸载保留第三方 wrapper 但自身停用透传，新插件实例可穿过保留的第三方链重新安装；无 original 的类补齐 parser 卸载后不再主动分发。
 - 差异收敛：请求侧与巡检变更在同一 `_changes` 日志折叠，每实例一条 first_old→last_new；changed 与 unchanged 互斥；中间代次不挂载；请求侧变化不安装补丁。
@@ -238,13 +226,13 @@ parser 挂载记录改为 `state -> event_name -> {original, wrapper}` 的字典
 
 ## 12. 验证记录
 
-全部在 bwrap 禁网沙箱、本体 .venv 只读依赖、无生产数据下执行：
+原多实例路由回归在 bwrap 禁网沙箱、本体 .venv 只读依赖、无生产数据下执行：
 
 - `tests/routing_test.py`：N 档随机解析严格命中 HTTP 身份、每请求恰一次本体索引查询、折叠消费（pending+扫描组合、删除恢复）、真实 botpy BotHttp token 契约、身份语义（WS 忽略 sandbox 配置、Webhook 沙箱、inst.appid）。
 - `tests/api_contract_test.py`：真实接口形状与端点限流、跨身份调用隔离、流式续片不重复扣窗口、被动窗口降级与身份隔离、429/401 语义、空响应/超时/403+11253 区分、webhook 补丁挂载/来源绑定/卸载恢复、重载跟随与改绑拒绝、refstore 命名空间。
 - `tests/intents_patch_test.py`：构造期注入时序、会话真值校验与告警去重、4013/4014 按实例剔位记忆、实例隔离、非 owner 不卸载、owner 卸载还原。
 - `tests/integration_test.py`：N 档混合 WS/Webhook 随机调用身份、扩展事件不可变来源与实例作用域订阅、自动 ACK 来源路由/幂等/阶段语义、在途请求不虚假中断、429 等待后重载不跨代次重放、权限拒绝按实例隔离、连续巡检任务/补丁/wrapper 零增长。
-- `tests/offline_test.py`：构建器/错误码/端点表/被动窗口/引用命名空间/配额增量回收/媒体/注册表/事件分发/就绪原语。
+- `tests/offline_test.py`：构建器/错误码/端点表/被动窗口/引用命名空间/配额增量回收/媒体/注册表/事件分发。
 - `tests/main_assembly_test.py`（真实 Main 装配）：视图创建时固定身份/改绑拒绝/插件卸载后旧视图失效、真实命名空间 invoke、自动回复字段契约、GET 不耗配额、上传-发送同代次、发送阶段预留语义、未知写结果不重放不退款、botpy 内部重置不重放写、缓存命中 await 后核验、ACK 接线与阶段语义、本体删除后旧 handler 不投递、scoped 订阅按 (pid, 身份) 绑定/按需 intents/解绑与改绑不继承、空闲状态回收、旧 state 引用清理、类级 parser 残留清理、事件任务取消、构造期 intents 还原、第三方 hook 保留与重载恢复、拒断 adapter.value 两条时序还原、协调折叠两场景、N 档随机调用身份。
 - 独立审查探针（主代理维护）：来源/结果语义、边界行为、协调折叠、规模路由、所有权（functools.wraps 形态）、清理有界性、事件回复字段与引用来源。
 - 真实 AstrBot 主进程完整启动冒烟（禁网临时目录、无生产凭据）：非空 template_list 配置经真实 AstrBotConfig 解析与 dashboard.validate_config 校验通过，按 AppID 限额覆盖生效（30/60/默认 60）；插件 loaded/ready、新入口齐备、initialize/协调任务运行；SIGINT 后 terminate 完成且插件任务归零、进程退出码 0。

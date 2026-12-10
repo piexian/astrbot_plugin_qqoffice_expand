@@ -1,198 +1,199 @@
-"""QQ 官方扩展的 SDK v2 服务门面，接入方式见 README。"""
+"""qq-office 服务的 JSON 边界和业务分发。"""
 
 from __future__ import annotations
 
-import asyncio
-import uuid
+import base64
+import math
+from functools import wraps
 
+from ..office_protocol import QQOfficeProtocol
 from . import builders
+from .errors import QQOfficeAPIError, QQOfficeNotSupported
+from .media import image_size, image_size_from, to_uploadable
 
-__all__ = [
-    "SERVICE_API_VERSION",
-    "FEATURES",
-    "PluginServiceError",
-    "ServiceClosedError",
-    "QQOfficeService",
-]
-
-SERVICE_API_VERSION = 2
-
-# 试点固定能力标识（共享约定第 5 节）；features 表示实现支持，
-# 不代表账号已获平台权限或当前可执行。
-FEATURES: tuple[str, ...] = (
-    "qq.instance",
-    "qq.events",
-    "qq.rich_message",
-    "qq.group",
-    "qq.c2c",
-    "qq.guild",
-    "qq.manage",
-)
-
-# 实例快照允许输出的安全字段白名单（RouteRecord.snapshot 的子集；
-# 不含 token/secret/config 与任何内部对象引用）。
-_SAFE_INSTANCE_FIELDS = (
-    "platform_id",
-    "adapter",
-    "mode",
-    "appid",
-    "environment",
-    "generation",
-    "transport_ready",
-    "closing",
-)
+_FEATURES = ("qq.instance", "qq.events", "qq.rich_message", "qq.group", "qq.c2c",
+             "qq.guild", "qq.manage")
+_INSTANCE_FIELDS = ("platform_id", "adapter", "mode", "appid", "environment",
+                    "generation", "transport_ready", "closing")
+_CALL_OPTIONS = {"path_params", "params", "json", "scene", "target_openid", "endpoint_key",
+                 "msg_id", "event_id", "msg_seq"}
 
 
-class PluginServiceError(RuntimeError):
-    """SDK 门面基础错误：稳定 ``code``，调用方按 code 降级（不吞成成功）。"""
-
-    def __init__(self, code: str, message: str):
-        self.code = code
-        super().__init__(message)
-
-
-class ServiceClosedError(PluginServiceError):
-    """服务正在关闭或已关闭（重载/卸载后旧服务永久失效）。"""
-
-    def __init__(self, message: str = "qqoffice_expand 服务已关闭，请重新获取服务对象"):
-        super().__init__("service_closed", message)
+def copy_json(value):
+    """复制普通 JSON 值，隔离调用方和提供方的可变容器。"""
+    try:
+        return _copy_json(value)
+    except RecursionError as exc:
+        raise ValueError("JSON 容器不能循环或嵌套过深") from exc
 
 
-class QQOfficeService:
-    """由插件托管生命周期的 QQ 官方扩展公开服务。"""
+def _copy_json(value):
+    kind = type(value)
+    if value is None or kind is str or kind is bool or kind is int:
+        return value
+    if kind is float:
+        if not math.isfinite(value):
+            raise ValueError("JSON 数值必须有限")
+        return value
+    if kind is list:
+        return [_copy_json(item) for item in value]
+    if kind is dict:
+        result = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError("JSON 对象的键必须是字符串")
+            result[key] = _copy_json(item)
+        return result
+    raise TypeError(f"服务仅接受普通 JSON 数据，收到 {kind.__name__}")
 
-    api_version = SERVICE_API_VERSION
 
-    def __init__(self, plugin):
+def _json_method(method):
+    @wraps(method)
+    async def checked(self, *args, **kwargs):
+        args = [copy_json(arg) for arg in args]
+        kwargs = copy_json(kwargs)
+        return copy_json(await method(self, *args, **kwargs))
+
+    return checked
+
+
+def _options(value: dict | None) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError("选项必须是 JSON 对象")
+    return value
+
+
+async def _image_dimensions(source: str) -> tuple[int, int]:
+    try:
+        upload = to_uploadable(source)
+    except QQOfficeAPIError as error:
+        # 媒体归一优先将短字符串识别为路径，小图片也可能是无前缀的 base64。
+        try:
+            data = base64.b64decode(source, validate=True)
+        except ValueError:
+            raise error from None
+        return image_size(data)
+    return await image_size_from(upload)
+
+
+class QQOfficeServiceImpl(QQOfficeProtocol):
+    """将公共服务调用交给当前实例的路由和资源管理器。"""
+
+    def __init__(self, plugin, resources):
         self._plugin = plugin
-        self.instance_id = uuid.uuid4().hex  # 每次插件加载唯一；重载后改变
-        self._state = "initializing"
-        self._reason: str | None = None
-        # 构建器为纯函数/类（产出普通 dict/str），不携带服务状态；
-        # 关闭后仍可用于本地组装 payload（发送会经视图再次核验来源）。
-        self.md = builders.md
-        self.reference = builders.reference
-        self.md_image = builders.md_image
+        self._resources = resources
 
-    # ---------------- 状态 ----------------
+    @_json_method
+    async def get_status(self) -> dict:
+        instances = {}
+        for pid, route in self._plugin.routes.routes.items():
+            snapshot = route.snapshot()
+            instances[pid] = {key: snapshot[key] for key in _INSTANCE_FIELDS}
+        return {"instances": instances}
 
-    @property
-    def state(self) -> str:
-        """当前服务状态：initializing/ready/unavailable/closing/closed。"""
-        return self._state
+    @_json_method
+    async def capabilities(self) -> dict:
+        return {"features": list(_FEATURES), "methods": self._plugin.registry.names()}
 
-    def get_status(self) -> dict:
-        """本地状态快照（同步、无网络、不刷新路由）。
+    @_json_method
+    async def bind_instance(self, platform_id: str) -> dict:
+        if not isinstance(platform_id, str) or not platform_id:
+            raise ValueError("platform_id 必须是非空字符串")
+        view = self._plugin._instance(platform_id)
+        return self._plugin._sources.instance_binding(view._bound)
 
-        ``ready`` 当且仅当 state 为 ready；根服务就绪不代表平台连接可用，
-        平台可用性见 ``instances`` 实例快照（只含安全字段）。
-        """
-        return {
-            "api_version": self.api_version,
-            "instance_id": self.instance_id,
-            "state": self._state,
-            "ready": self._state == "ready",
-            "reason": self._reason,
-            "instances": self._instance_snapshots(),
-        }
+    @_json_method
+    async def invoke(self, binding: dict, name: str, args: list | None = None,
+                     kwargs: dict | None = None) -> dict | list | str:
+        if args is not None and not isinstance(args, list):
+            raise TypeError("args 必须是 JSON 数组")
+        args = [] if args is None else args
+        kwargs = _options(kwargs)
+        if reserved := kwargs.keys() & {"_ctx", "_phase"}:
+            raise ValueError(f"不能指定内部参数: {', '.join(sorted(reserved))}")
+        view = self._plugin._view_for(binding)
+        if name == "c2c.input_notify":
+            return await self._resources.input_notify(view, *args, **kwargs)
+        return await view.invoke(name, *args, **kwargs)
 
-    def capabilities(self) -> dict:
-        """能力声明（本地、无副作用；实现支持 ≠ 账号已获平台权限）。"""
-        return {"api_version": self.api_version, "features": list(FEATURES)}
+    @_json_method
+    async def call(self, binding: dict, method: str, path: str,
+                   options: dict | None = None) -> dict | list:
+        options = _options(options)
+        if unknown := options.keys() - _CALL_OPTIONS:
+            raise ValueError(f"未知 call 选项: {', '.join(sorted(unknown))}")
+        return await self._plugin._view_for(binding).call(method, path, **options)
 
-    async def wait_ready(self, timeout: float | None = None) -> dict:
-        """等待根服务就绪；成功返回 get_status 同形快照。
-
-        - 超时抛 TimeoutError（调用方应显式设置有界超时；None 表示不设界，
-          由调用方自行承担）。
-        - closing/closed 抛 PluginServiceError(code="service_closed")。
-        - unavailable（initialize 失败）不会自动恢复，将一直等到超时。
-        """
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
-        while True:
-            status = self.get_status()
-            if status["ready"]:
-                return status
-            if status["state"] in ("closing", "closed"):
-                raise ServiceClosedError()
-            if deadline is not None and loop.time() >= deadline:
-                raise TimeoutError(
-                    f"qqoffice_expand 服务在 {timeout}s 内未就绪"
-                    f"（state={status['state']} reason={status['reason']}）"
-                )
-            await asyncio.sleep(0.05)
-
-    def _instance_snapshots(self) -> dict[str, dict]:
-        """读取本地路由记录；实际调用仍须核验本体当前实例。"""
-        routes = getattr(self._plugin, "routes", None)
-        if routes is None:
-            return {}
-        snapshots: dict[str, dict] = {}
-        for pid, record in list(routes.routes.items()):
-            try:
-                full = record.snapshot()
-            except Exception:
-                continue  # 单实例异常不阻塞状态查询
-            snapshots[pid] = {k: full[k] for k in _SAFE_INSTANCE_FIELDS if k in full}
-        return snapshots
-
-    # ---------------- 生命周期钩子（由插件本体调用） ----------------
-
-    def mark_ready(self) -> None:
-        self._check_open()
-        self._state, self._reason = "ready", None
-
-    def mark_unavailable(self, reason: str) -> None:
-        if self._state in ("closing", "closed"):
-            return
-        self._state, self._reason = "unavailable", reason
-
-    def mark_closing(self) -> None:
-        """terminate 一开始调用：立即拒绝新业务（在途操作由路由层收尾）。"""
-        if self._state != "closed":
-            self._state, self._reason = "closing", "service_closed"
-
-    def mark_closed(self) -> None:
-        """terminate 清理完成后调用：旧服务永久失效；get_status 仍可查询。"""
-        self._state, self._reason = "closed", "service_closed"
-
-    # ---------------- 业务委托 ----------------
-
-    def _check_open(self) -> None:
-        if self._state in ("closing", "closed"):
-            raise ServiceClosedError()
-
-    def instance(self, platform_id: str):
-        """按配置实例 ID 取主动调用视图（身份创建时固定；语义见 README）。"""
-        self._check_open()
-        return self._plugin.instance(platform_id)
-
-    def for_event(self, event):
-        """从事件绑定来源视图（原生事件核验来源；扩展事件用不可变来源）。"""
-        self._check_open()
-        return self._plugin.for_event(event)
-
-    def on(self, event_type: str, handler):
-        """全局订阅全部实例的该事件；返回解绑闭包（消费者 terminate 时解绑）。"""
-        self._check_open()
-        return self._plugin.on(event_type, handler)
-
-    def on_any(self, handler):
-        """全局透传订阅；返回解绑闭包。"""
-        self._check_open()
-        return self._plugin.on_any(handler)
-
-    def ref_from_event(self, event) -> str | None:
-        """取事件消息的 REFIDX（按来源机器人命名空间隔离）。"""
-        self._check_open()
-        return self._plugin.ref_from_event(event)
-
-    def __repr__(self) -> str:  # pragma: no cover - 调试可读性
-        return (
-            f"<QQOfficeService api_version={self.api_version} "
-            f"instance_id={self.instance_id} state={self._state}>"
+    @_json_method
+    async def send_rich(self, binding: dict, *, content: str | None = None,
+                        markdown: dict | None = None, reference: dict | None = None,
+                        media: str | dict | list | None = None, file_type: int = 1,
+                        msg_id: str | None = None, event_id: str | None = None,
+                        event_id_source: str | None = None, msg_seq: int | None = None,
+                        extra: dict | None = None, on_mutex: str = "drop_reference",
+                        scene: str | None = None, target_openid: str | None = None) -> dict:
+        view = self._plugin._view_for(binding)
+        return await view.send_rich(
+            content=content, markdown=markdown, reference=reference, media=media,
+            file_type=file_type, msg_id=msg_id, event_id=event_id, event_id_source=event_id_source,
+            msg_seq=msg_seq, extra=extra, on_mutex=on_mutex, scene=scene, target_openid=target_openid,
         )
 
-    # 注意：不定义 __getattr__，不透传任意属性；config/HTTP/路由器/令牌
-    # 均不可经门面访问，根服务亦无 send_rich / group（必须先绑定视图）。
+    @_json_method
+    async def upload_media(self, binding: dict, scene: str, openid: str, source: str | list,
+                           file_type: int = 1, srv_send_msg: bool = False) -> dict:
+        if scene not in ("group", "c2c"):
+            raise QQOfficeNotSupported("upload_media 仅支持 group 和 c2c 场景")
+        return await self._plugin._view_for(binding).upload_media(
+            scene, openid, source, file_type, srv_send_msg,
+        )
+
+    @_json_method
+    async def material_upload(self, binding: dict, source: str | list) -> dict:
+        return await self._plugin._view_for(binding).material_upload(source)
+
+    @_json_method
+    async def ref_from_event(self, binding: dict) -> str | None:
+        view = self._plugin._view_for(binding)
+        if view._bound.source_generation is None:
+            raise QQOfficeNotSupported("ref_from_event 需要事件引用")
+        return view._event_ref
+
+    @_json_method
+    async def md(self, content: str | None = None, *, template_id: str | None = None,
+                 params: dict | list | None = None, extra: dict | None = None) -> dict:
+        return builders.md(content, template_id=template_id, params=params, **_options(extra))
+
+    @_json_method
+    async def reference(self, ref_id: str, *, extra: dict | None = None) -> dict:
+        return builders.reference(ref_id, **_options(extra))
+
+    @_json_method
+    async def md_image(self, url: str, *, width: int | None = None,
+                       height: int | None = None, source: str | None = None) -> str:
+        if source is not None and (width is None or height is None):
+            if not isinstance(source, str):
+                raise TypeError("图片来源必须是字符串")
+            w, h = await _image_dimensions(source)
+            width = w if width is None else width
+            height = h if height is None else height
+        return builders.md_image(url, width=width, height=height)
+
+    @_json_method
+    async def subscribe(self, plugin_id: str, service_id: str, event_type: str | None = None,
+                        binding: dict | None = None) -> str:
+        return await self._resources.subscribe(plugin_id, service_id, event_type=event_type, binding=binding)
+
+    @_json_method
+    async def unsubscribe(self, subscription_id: str) -> bool:
+        return await self._resources.unsubscribe(subscription_id)
+
+    @_json_method
+    async def input_status(self, task_id: str) -> dict:
+        return await self._resources.input_status(task_id)
+
+    @_json_method
+    async def cancel_input(self, task_id: str) -> bool:
+        return await self._resources.cancel_input(task_id)

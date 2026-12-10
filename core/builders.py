@@ -48,7 +48,7 @@ def reference(ref_id: str | None = None, **extra) -> dict:
     """构建 message_reference 段。
 
     ref_id 即 REFIDX_xxx 引用索引：
-    - 引用收到的消息：从事件 message_scene.ext 的 msg_idx 取（svc.ref_from_event）
+    - 引用收到的消息：由 qq-office 的 ref_from_event(binding) 读取原消息的 msg_idx。
     - 引用机器人自己发的消息：从发送响应 ext_info.ref_idx 取（refstore）
     """
     if not ref_id:

@@ -1,21 +1,18 @@
 # -*- coding: utf-8 -*-
-"""intents 构造期注入 / 会话真值校验 / 4013/4014 自愈 / 实例隔离 的离线仿真测试。
-
-用假的适配器模块（sys.modules 桩）模拟 botpy 时序：
-client.intents 快照进 session['intent'] 后 identify 只读快照。
-N 实例版：denied_bits 归运行实例（_InstancePatch），A 被拒不影响 B。
-"""
+"""用宿主 QQ 适配器验证构造期 intents 注入、会话快照、拒断自愈和实例隔离。"""
+import asyncio
 import sys
 import types
 
-from pathlib import Path
+from host_fixture import ROOT
+from astrbot.core.platform.sources.qqofficial import qqofficial_platform_adapter as qoa
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(ROOT))
 
 from core.events import AdapterPatcher, EventBus  # noqa: E402
 from core.routing import RobotStates, RouteCore  # noqa: E402
 
-BASE = (1 << 30) | (1 << 25) | (1 << 12)   # AstrBot 适配器基础 intents
+BASE = (1 << 30) | (1 << 25) | (1 << 12)   # 用于模拟还没有申请互动事件的旧会话
 BOOT_BITS = (1 << 24) | (1 << 26) | (1 << 27)  # 默认构造期注入（guild_p2 无订阅）
 
 ok = 0
@@ -24,11 +21,6 @@ def t(name, cond):
     assert cond, f"FAIL: {name}"
     ok += 1
     print(f"  ok  {name}")
-
-
-class FakeIntents:
-    def __init__(self, value):
-        self.value = value
 
 
 class FakeClient:
@@ -43,20 +35,10 @@ class FakeClient:
         return self.closed
 
 
-class FakeAdapter:
-    """模拟 QQOfficialPlatformAdapter.__init__：先建 Intents 再建 client。"""
-    def __init__(self, pid="官机"):
-        self.meta_obj = types.SimpleNamespace(name="qq_official", id=pid)
-        self.config = {"id": pid, "appid": "A1", "secret": "s"}
-        self.appid = "A1"
-        self.intents = FakeIntents(BASE)
-        self.client = FakeClient(self.intents.value)
-
-    def meta(self):
-        return self.meta_obj
-
-    def get_client(self):
-        return self.client
+def make_adapter(pid="官机"):
+    config = {"id": pid, "appid": "A1", "secret": "fixture", "enable_group_c2c": True,
+              "enable_guild_direct_message": True}
+    return qoa.QQOfficialPlatformAdapter(config, {}, asyncio.Queue())
 
 
 class FakeWS:
@@ -96,22 +78,6 @@ class LogSink:
         return sum(1 for lv, _ in self.records if lv == level)
 
 
-def make_stub_module():
-    for name in (
-        "astrbot", "astrbot.core", "astrbot.core.platform",
-        "astrbot.core.platform.sources",
-        "astrbot.core.platform.sources.qqofficial",
-    ):
-        sys.modules.setdefault(name, types.ModuleType(name))
-    qoa = types.ModuleType(
-        "astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter"
-    )
-    qoa.QQOfficialPlatformAdapter = FakeAdapter
-    qoa.ManagedBotWebSocket = FakeWS
-    sys.modules[qoa.__name__] = qoa
-    return qoa
-
-
 def make_routes(logger=None):
     manager = types.SimpleNamespace(_inst_map={})
     routes = RouteCore(manager, RobotStates(), logger=logger)
@@ -131,16 +97,16 @@ def register(manager, adapter, pid="官机"):
 
 
 # ---------- 1. 构造期注入：快照前完成 ----------
-qoa = make_stub_module()
+host_base = make_adapter().client.intents
 sink = LogSink()
 manager, routes = make_routes(sink)
 patcher = make_patcher(routes, sink)
 patcher.install_adapter_hooks()
 t("hooks installed", patcher._hooks_installed is True)
 
-adapter = FakeAdapter()  # 适配器实例化（注入应已发生）
-t("ctor inject client.intents", adapter.client.intents == BASE | BOOT_BITS)
-t("ctor inject adapter.intents.value", adapter.intents.value == BASE | BOOT_BITS)
+adapter = make_adapter()  # 适配器实例化（注入应已发生）
+t("ctor inject client.intents", adapter.client.intents == host_base | BOOT_BITS)
+t("ctor inject adapter.intents.value", adapter.intents.value == host_base | BOOT_BITS)
 
 session = {"intent": adapter.client.intents, "session_id": ""}  # _pool_init 快照
 t("identify snapshot carries bits", session["intent"] & BOOT_BITS == BOOT_BITS)
@@ -160,11 +126,10 @@ client._connection = conn
 active = {"intent": BASE, "session_id": "S1"}  # 已 identify，缺扩展位
 client._active_websockets.add(FakeWS(session=active, client=client))
 
-adapter2 = FakeAdapter()
+adapter2 = make_adapter()
 adapter2.client = client
 register(manager, adapter2)
 patcher.refresh()             # 建路由 + 挂载 + 第一次真值校验（活跃缺位 → 告警 1 次）
-pid = adapter2.meta_obj.id
 t("runtime client.intents merged", client.intents & BOOT_BITS == BOOT_BITS)
 t("pending session patched", pending["intent"] & BOOT_BITS == BOOT_BITS)
 t("active session untouched", active["intent"] == BASE)  # 真值不被伪造
@@ -196,8 +161,8 @@ t("heal error logged", any("4014" in m for lv, m in sink.records if lv == "error
 t("boot_bits excluded", patcher._boot_bits(patch_rec) == 0)
 
 # 实例隔离：另一实例 B 不受 A 拒绝影响；A 同 ID 替换恢复旧补丁
-manager._inst_map["官机"] = {"inst": FakeAdapter("官机"), "client_id": "u"}
-manager._inst_map["B机"] = {"inst": FakeAdapter("B机"), "client_id": "u2"}
+manager._inst_map["官机"] = {"inst": make_adapter("官机"), "client_id": "u"}
+manager._inst_map["B机"] = {"inst": make_adapter("B机"), "client_id": "u2"}
 patcher.refresh()
 patch_b = [p for p in patcher._patches.values() if p.route.platform_id == "B机"][0]
 t("instance B unaffected", patch_b.denied_bits == 0 and patch_b.route.robot_key.appid == "A1")
@@ -231,8 +196,8 @@ t("non-owner uninstall keeps hooks",
   and qoa.ManagedBotWebSocket.on_closed is installed_closed)
 # 实际 owner 卸载并还原
 patcher.uninstall_adapter_hooks()
-adapter3 = FakeAdapter()
-t("uninstall restores __init__", adapter3.client.intents == BASE
+adapter3 = make_adapter()
+t("uninstall restores __init__", adapter3.client.intents == host_base
   and qoa.QQOfficialPlatformAdapter.__init__ is original_init
   and qoa.ManagedBotWebSocket.on_closed is original_closed)
 

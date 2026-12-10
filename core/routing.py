@@ -479,7 +479,7 @@ class PlatformIndex:
 
             raise QQOfficeNotSupported(
                 "AstrBot PlatformManager 缺少 _inst_map 映射，多实例路由无法工作；"
-                "请核对 AstrBot 版本（需 4.28+ 的 platform manager 实现）"
+                "请使用 AstrBot 4.30.4 或更高版本"
             )
         return inst_map
 

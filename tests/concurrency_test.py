@@ -2,21 +2,16 @@
 
 import asyncio
 import contextvars
-import importlib.util
-import sys
+import importlib
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-spec = importlib.util.spec_from_file_location(
-    "assembly_fixture", ROOT / "tests/main_assembly_test.py"
-)
-fixture = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixture)
+import main_assembly_test as fixture
+from host_fixture import PROVIDER_ID, SERVICES, initialize_main, make_context
+from token_guard_test import Transport
+
 M, C, R = fixture.M, fixture.C, fixture.R
-E = __import__("qqoffice_main_test.core.events", fromlist=["EventBus"])
+E = importlib.import_module(f"{M.__package__}.core.events")
 
 
 async def drain(bus):
@@ -48,13 +43,13 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
             async def manual(ev):
                 try:
-                    await svc.for_event(ev).manage.interaction_ack(
+                    await svc._view_for(ev._binding).manage.interaction_ack(
                         ev.interaction_id, code=1
                     )
                 except Exception as exc:
                     failures.append(type(exc).__name__)
 
-            svc.on("INTERACTION_CREATE", manual)
+            svc.event_bus.on("INTERACTION_CREATE", manual)
             await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertEqual(
@@ -71,7 +66,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
 
             inst.client.http.on_request = hold
-            view = svc.instance("A")
+            view = svc._instance("A")
             first = asyncio.create_task(view.manage.interaction_ack("I", code=1))
             await entered.wait()
             with self.assertRaises(C.qo_errors.QQOfficeDuplicateAck):
@@ -94,16 +89,16 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
                 inst.client.http.on_request = fail
                 with self.assertRaises(type(exception)):
-                    await svc.instance("A").manage.interaction_ack("I")
+                    await svc._instance("A").manage.interaction_ack("I")
                 state = svc.states.get(svc.routes.route_of("A").robot_key)
                 self.assertEqual(state.acks.state_of("I"), expected)
                 inst.client.http.on_request = None
                 if expected is None:
-                    await svc.instance("A").manage.interaction_ack("I")
+                    await svc._instance("A").manage.interaction_ack("I")
                     self.assertEqual(state.acks.state_of("I"), "succeeded")
                 else:
                     with self.assertRaises(C.qo_errors.QQOfficeDuplicateAck):
-                        await svc.instance("A").manage.interaction_ack("I")
+                        await svc._instance("A").manage.interaction_ack("I")
 
     async def test_cancel_auto_ack_before_start_returns_ownership(self):
         async with fixture.service() as (svc, _, inst):
@@ -119,7 +114,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             second = fixture.adapter(pid="B")
             pm._inst_map["B"] = {"inst": second}
             svc.refresh()
-            views = [svc.instance("A"), svc.instance("B")]
+            views = [svc._instance("A"), svc._instance("B")]
             state = inst.client._connection.state
             state.parsers["group_at_message_create"]({"d": {
                 "id": "M", "group_openid": "G", "author": {"member_openid": "U"},
@@ -161,7 +156,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             parsers["group_at_message_create"]({"d": {
                 "id": "M", "group_openid": "G", "author": {"member_openid": "U"},
             }})
-            view = svc.instance("A")
+            view = svc._instance("A")
             for seq in range(5, 9):
                 await view.group.send("G", "群内回复", msg_id="M", msg_seq=seq)
             inst.client.http.on_request = reject
@@ -179,21 +174,26 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         from botpy.robot import Token
 
         baseline = Token.check_token
-        svc = M.Main(fixture.NS(platform_manager=fixture.NS(_inst_map={})), {})
+        svc = M.Main(make_context(fixture.NS(_inst_map={})), {})
         with patch.object(
             M.AdapterPatcher, "refresh", side_effect=RuntimeError("initialize failed")
         ):
-            with self.assertRaises(RuntimeError):
-                await svc.initialize()
+            with self.assertRaisesRegex(RuntimeError, "initialize failed"):
+                await initialize_main(svc)
         self.assertIs(Token.check_token, baseline)
         self.assertTrue(svc.event_bus._stopping)
         self.assertTrue(svc.patcher._stopping)
-        self.assertEqual(svc._service.state, "unavailable")
+        for name in SERVICES:
+            self.assertFalse(svc.context.service.probe(PROVIDER_ID, name))
         await svc.terminate()
+        with self.assertRaisesRegex(RuntimeError, "不能重新初始化"):
+            await initialize_main(svc)
+        self.assertIsNone(svc._coordinator)
+        self.assertIs(Token.check_token, baseline)
 
     async def test_invalid_sequence_does_not_consume_window(self):
         async with fixture.service() as (svc, _, inst):
-            view = svc.instance("A")
+            view = svc._instance("A")
             with self.assertRaises(C.QQOfficeNotSupported):
                 await view.group.send("G", "reply", msg_id="M", msg_seq="1")
             state = svc.states.get(view.robot_key)
@@ -210,7 +210,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
 
             inst.client.http.on_request = hold
-            task = asyncio.create_task(svc.instance("A").manage.interaction_ack("I"))
+            task = asyncio.create_task(svc._instance("A").manage.interaction_ack("I"))
             await entered.wait()
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -219,18 +219,13 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state.acks.state_of("I"), "settled")
             self.assertFalse(state.in_use)
             with self.assertRaises(C.qo_errors.QQOfficeDuplicateAck):
-                await svc.instance("A").manage.interaction_ack("I")
+                await svc._instance("A").manage.interaction_ack("I")
             self.assertEqual(len(inst.client.http.calls), 1)
 
     async def test_token_expiry_and_late_401_use_one_refresh(self):
         from botpy.robot import Token
 
-        helper_spec = importlib.util.spec_from_file_location(
-            "token_fixture", ROOT / "tests/token_guard_test.py"
-        )
-        helper = importlib.util.module_from_spec(helper_spec)
-        helper_spec.loader.exec_module(helper)
-        transport = helper.Transport()
+        transport = Transport()
         transport.same_value = True
         transport.gate.set()
         expired = asyncio.Event()
@@ -258,7 +253,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
             inst.client.http.request = request
             with patch("botpy.robot.aiohttp.ClientSession", transport.session):
-                view = svc.instance("A")
+                view = svc._instance("A")
                 first = asyncio.create_task(view.group.send("G", "expiry", msg_id="M"))
                 await expired.wait()
                 second = asyncio.create_task(view.group.send("G", "force", msg_id="M"))
@@ -272,18 +267,13 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_token_refresh_cancel_or_reload_does_not_dispatch(self):
         from botpy.robot import Token
 
-        helper_spec = importlib.util.spec_from_file_location(
-            "token_fixture", ROOT / "tests/token_guard_test.py"
-        )
-        helper = importlib.util.module_from_spec(helper_spec)
-        helper_spec.loader.exec_module(helper)
         for mode in ("cancel", "reload"):
-            transport = helper.Transport()
+            transport = Transport()
             async with fixture.service() as (svc, pm, inst):
                 inst.client.http._token = Token("mock-app", "mock-secret")
                 with patch("botpy.robot.aiohttp.ClientSession", transport.session):
                     task = asyncio.create_task(
-                        svc.instance("A").group.send("G", "reply", msg_id="M")
+                        svc._instance("A").group.send("G", "reply", msg_id="M")
                     )
                     await transport.started.wait()
                     if mode == "cancel":
@@ -333,7 +323,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
 
             state.rate.acquire = hold
-            task = asyncio.create_task(svc.instance("A").manage.interaction_ack("I"))
+            task = asyncio.create_task(svc._instance("A").manage.interaction_ack("I"))
             await entered.wait()
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -351,7 +341,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
             inst.client.http.on_request = reject_once
             with patch.object(C.asyncio, "sleep", return_value=None):
-                await svc.instance("A").group.send("G", "reply", msg_id="M")
+                await svc._instance("A").group.send("G", "reply", msg_id="M")
             seqs = [call[2]["json"]["msg_seq"] for call in inst.client.http.calls]
             self.assertEqual(len(seqs), 2)
             self.assertEqual(seqs[0], seqs[1])
@@ -394,7 +384,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 finished.set()
 
             svc.event_bus.stop = delayed_stop
-            svc.on("GROUP_MEMBER_ADD", close)
+            svc.event_bus.on("GROUP_MEMBER_ADD", close)
             await inst.client.on_group_member_add({"id": "E", "group_openid": "G"})
             await entered.wait()
             external = asyncio.create_task(svc.terminate())
@@ -403,7 +393,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(
                 asyncio.gather(external, second, finished.wait()), timeout=1
             )
-            self.assertEqual(svc._service.state, "closed")
+            self.assertTrue(svc._closed)
             self.assertTrue(svc.patcher._stopping)
 
     async def test_event_backlog_bounded_and_counted(self):
@@ -451,7 +441,7 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 started.set()
                 await asyncio.Event().wait()
 
-            svc.on("GROUP_MEMBER_ADD", slow)
+            svc.event_bus.on("GROUP_MEMBER_ADD", slow)
             await inst.client.on_group_member_add({"id": "E", "group_openid": "G"})
             await started.wait()
             await inst.client.on_qqoffice_interaction_create({"id": "I", "type": 12})
@@ -467,10 +457,10 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await svc.terminate()
                 finished.set()
 
-            svc.on("GROUP_MEMBER_ADD", close)
+            svc.event_bus.on("GROUP_MEMBER_ADD", close)
             await inst.client.on_group_member_add({"id": "E", "group_openid": "G"})
             await asyncio.wait_for(finished.wait(), timeout=1)
-            self.assertEqual(svc._service.state, "closed")
+            self.assertTrue(svc._closed)
             self.assertTrue(svc.patcher._stopping)
             self.assertEqual(svc.event_bus.status()["queued_handlers"], 0)
 
@@ -540,14 +530,15 @@ class ConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 await svc.terminate()
 
             svc._token_guard.stop = slow_stop
-            svc.on("GROUP_MEMBER_ADD", close)
+            svc.event_bus.on("GROUP_MEMBER_ADD", close)
             await inst.client.on_group_member_add({"id": "E", "group_openid": "G"})
             await asyncio.gather(*list(svc.event_bus._tasks))
             self.assertEqual(svc.event_bus.status()["handler_timeouts"], 1)
-            self.assertEqual(svc._service.state, "closing")
+            self.assertFalse(svc._closed)
+            self.assertFalse(svc.routes._active)
             self.assertIsNotNone(svc._token_guard._state)
             await svc.terminate()
-            self.assertEqual(svc._service.state, "closed")
+            self.assertTrue(svc._closed)
             self.assertIsNone(svc._token_guard._state)
 
     async def test_overload_warning_repeats_after_interval(self):
