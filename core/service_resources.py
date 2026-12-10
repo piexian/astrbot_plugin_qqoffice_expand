@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import secrets
 from collections import OrderedDict
@@ -12,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
+from astrbot.api import logger
 from astrbot.api.star import ServiceUnavailableError
 
 from .errors import QQOfficeAPIError, QQOfficeGatewayError, RATE_LIMITED_CODES, TOKEN_EXPIRED_CODES
@@ -25,7 +25,6 @@ __all__ = ["ServiceResources"]
 _INPUT_KEEPALIVE_INTERVAL = 50.0
 _FINISHED_INPUT_LIMIT = 128
 _SERVICE_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
-_logger = logging.getLogger(__name__)
 
 
 def _plugin_id(value: str | None, name: str) -> str:
@@ -200,7 +199,7 @@ class ServiceResources:
                 if not retryable:
                     raise
                 job.last_error = _error_name(exc)
-                _logger.warning("输入状态续发等待下一周期：%s", job.last_error)
+                logger.warning("输入状态续发等待下一周期：%s", job.last_error)
             else:
                 job.sent += 1
                 job.last_error = None
@@ -209,7 +208,7 @@ class ServiceResources:
     def _finish_input(self, task_id: str) -> None:
         status = self._inputs.pop(task_id).snapshot()
         if status["state"] == "failed":
-            _logger.warning("输入状态续发已停止：%s", status["error"])
+            logger.warning("输入状态续发已停止：%s", status["error"])
         self._finished[task_id] = status
         if len(self._finished) > _FINISHED_INPUT_LIMIT:
             self._finished.popitem(last=False)
